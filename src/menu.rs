@@ -258,17 +258,17 @@ impl LfrMenu {
             Row::action("Dial 911 (My Location)")
                 .detail(if on_duty { format!("{}: Backup", st.call_key) } else { st.call_key.clone() })
                 .description(
-                    "Police come to your location (no wanted stars for calling). On duty this radios for a Local Patrol backup unit.",
+                    "A patrol car drives to you (you never get wanted stars for calling). On duty this radios for a Local Patrol backup unit.",
                 ),
-            Row::action("Dial 911 (Map Waypoint - Distraction)")
-                .detail("GPS")
-                .description("Lure police to your map waypoint while you slip away or rob a store."),
+            Row::action("Dial 911 (Map Waypoint)")
+                .detail(format!("GPS / {0} {0}", st.call_key))
+                .description(format!(
+                    "Send a patrol car to your map waypoint (or press {} twice). Lure police away while you slip off.",
+                    st.call_key
+                )),
             Row::action("Dismiss Active Dispatch")
                 .detail(if units > 0 { "Active" } else { "None" })
                 .description("Cancel the 911 call and remove its units."),
-            Row::toggle("False Report Penalty (1-Star)", cfg.false_report_penalty).description(
-                "If On, staying at the scene with no criminals after inspection gives 1 wanted star (never on duty).",
-            ),
             Row::action("Units Per Call")
                 .detail(cfg.units_label())
                 .description("Number of police cruisers and officers sent per 911 call."),
@@ -399,10 +399,6 @@ impl LfrMenu {
                     "LFR: Auto-Dispatch PAUSED."
                 });
             }
-            (PAGE_CALL_911, 4) => {
-                st.borrow_mut().call911.config.false_report_penalty = on;
-                crate::save_settings(g, st);
-            }
             (PAGE_FEATURES, 0) => crate::set_feature(g, st, true, on)?,
             (PAGE_FEATURES, 1) => crate::set_feature(g, st, false, on)?,
             _ => {}
@@ -510,11 +506,11 @@ impl LfrMenu {
             (PAGE_CALL_911, 1) => call911::dial(g, st, CallTarget::PlayerLocation)?,
             (PAGE_CALL_911, 2) => call911::dial(g, st, CallTarget::MapWaypoint)?,
             (PAGE_CALL_911, 3) => call911::cleanup_dispatch(g, st, true),
-            (PAGE_CALL_911, 5) => {
+            (PAGE_CALL_911, 4) => {
                 st.borrow_mut().call911.config.toggle_units();
                 crate::save_settings(g, st);
             }
-            (PAGE_CALL_911, 6) => {
+            (PAGE_CALL_911, 5) => {
                 st.borrow_mut().call911.config.cycle_cooldown();
                 crate::save_settings(g, st);
             }

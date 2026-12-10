@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.3.3
+
+- **Fix: 911 police really come to you.** The call used to count as "arrived" after 30 seconds
+  even when the patrol car was still far away (or stuck where it spawned), then said nothing was
+  found. Now the patrol car starts on a street 60-150 m from you, next to the traffic already
+  there, and drives to you; the call is answered only when officers are actually on scene. A car
+  that gets stuck is moved to a closer street once, then the officers run the rest of the way.
+  Far calls are driven in legs, so a far map waypoint works too.
+- **Fix: no more wanted level for calling 911.** The "False Report Penalty" (a star when the
+  police found nothing) is gone, and its menu switch with it. Calling the police never gives you
+  stars.
+- **Call to your waypoint is easier to find:** press 9 again within 3 seconds of a call and the
+  car goes to your map waypoint instead. Still in the menu (Call 911 -> Dial 911 (Map Waypoint))
+  and as the bindable `call_911_waypoint` action.
+- If no unit gets through within a few minutes, the call ends with "Units couldn't get through".
+
 ## v0.3.2
 
 - **Fix: no more crash when the menu opens.** The previous release was built on a VIper menu change (text that shrinks to fit) that made the game crash with a "device removed" error whenever this mod's menu opened. The menu is back to the VIper 0.2.24 one; your keys and settings are kept (VIper 8711262f).

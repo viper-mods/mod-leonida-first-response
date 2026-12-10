@@ -1,13 +1,13 @@
-//! Leonida First Response (LFR) v0.3.0: an LSPDFR-inspired law enforcement mod for GTA VI, with
+//! Leonida First Response (LFR): an LSPDFR-inspired law enforcement mod for GTA VI, with
 //! civilian 911 calls built in.
 //!
 //! Two feature groups, each with its own switch in the menu (LFR -> Features):
 //! - **Law Enforcement**: On / Off Duty (wanted level suppression, officer loadout & armor, optional
 //!   automatic officer model swap), emergency vehicles, law enforcement models, traffic stops,
 //!   detain / escort / book suspects, randomized dispatch callouts and AI police backup.
-//! - **Call 911**: dial 911 (9) to send police to you or to your map waypoint. Calling is never
-//!   a crime; officers engage real threats, leave if you slipped away, and (optionally) give you one
-//!   wanted star for a false report.
+//! - **Call 911**: dial 911 (9) to send a patrol car to you; 9 again within 3 s (or the menu)
+//!   sends it to your map waypoint. Calling never gives you wanted stars; officers engage real
+//!   threats and leave when there is nothing to find.
 //!
 //! Both use one police spawn system (`police.rs`). On duty, 9 radios for a Local Patrol backup
 //! unit instead of placing a civilian call.
@@ -52,7 +52,6 @@ const SETTING_AUTO_EQUIP_MODEL: &str = "auto_equip_officer_model";
 const SETTING_OFFICER_MODEL: &str = "officer_model";
 const SETTING_FEATURE_DUTY: &str = "features.law_enforcement";
 const SETTING_FEATURE_911: &str = "features.call_911";
-const SETTING_911_FALSE_REPORT: &str = "call_911.false_report_penalty";
 const SETTING_911_UNITS: &str = "call_911.units_per_call";
 const SETTING_911_COOLDOWN: &str = "call_911.cooldown_idx";
 const SETTING_MIGRATED_911: &str = "migrated.call_911";
@@ -183,9 +182,6 @@ pub fn ensure_settings_loaded(g: &Game<'_>, state: &Shared) {
     st.duty_enabled = s.get_bool(SETTING_FEATURE_DUTY).unwrap_or(true);
     st.call911_enabled = s.get_bool(SETTING_FEATURE_911).unwrap_or(true);
     let cfg = &mut st.call911.config;
-    if let Some(v) = s.get_bool(SETTING_911_FALSE_REPORT) {
-        cfg.false_report_penalty = v;
-    }
     if let Some(v) = s.get_i64(SETTING_911_UNITS) {
         cfg.units_per_call = if v >= 2 { 2 } else { 1 };
     }
@@ -206,7 +202,6 @@ pub fn save_settings(g: &Game<'_>, state: &Shared) {
         let _ = s.set(SETTING_FEATURE_DUTY, st.duty_enabled);
         let _ = s.set(SETTING_FEATURE_911, st.call911_enabled);
         let cfg = st.call911.config;
-        let _ = s.set(SETTING_911_FALSE_REPORT, cfg.false_report_penalty);
         let _ = s.set(SETTING_911_UNITS, cfg.units_per_call as i64);
         let _ = s.set(SETTING_911_COOLDOWN, cfg.cooldown_idx as i64);
     }
@@ -218,6 +213,8 @@ pub fn save_settings(g: &Game<'_>, state: &Shared) {
 /// The settings the absorbed Call 911 mod kept in its store (`mods\viper-call-911\store.txt`).
 #[derive(Default, Debug, PartialEq, Eq)]
 struct Old911Settings {
+    /// Read but not carried: the false report penalty is gone (callers never get wanted stars).
+    #[allow(dead_code)]
     false_report_penalty: Option<bool>,
     units_per_call: Option<i64>,
     cooldown_idx: Option<i64>,
@@ -254,10 +251,6 @@ fn migrate_call_911_settings(g: &Game<'_>) {
         .map(|t| parse_old_911_store(&t))
         .unwrap_or_default();
     let mut carried = 0;
-    if let Some(v) = old.false_report_penalty.filter(|_| s.get(SETTING_911_FALSE_REPORT).is_none()) {
-        let _ = s.set(SETTING_911_FALSE_REPORT, v);
-        carried += 1;
-    }
     if let Some(v) = old.units_per_call.filter(|_| s.get(SETTING_911_UNITS).is_none()) {
         let _ = s.set(SETTING_911_UNITS, v);
         carried += 1;
@@ -349,11 +342,19 @@ fn register(m: &mut Mod) {
         .description("LSPDFR-inspired law enforcement for GTA VI, with civilian 911 calls");
 
     let state: Shared = Rc::new(RefCell::new(LfrState::default()));
+    let quick_test = m.setting_bool("quick_test_input").unwrap_or(false);
 
     let st = state.clone();
     m.on_start(move |g| {
         ensure_launcher_keys_seeded();
         ensure_settings_loaded(g, &st);
+        if quick_test {
+            let qt = st.clone();
+            g.every(500, move |g| {
+                run_quick_test(g, &qt);
+                Ok(viper::Flow::Continue)
+            });
+        }
         Ok(())
     });
 
@@ -421,6 +422,47 @@ fn register(m: &mut Mod) {
     // Clean hot-reload unload: remove all blips, delete spawned entities, restore model & wanted.
     let st = state;
     m.on_unload(move |g| duty::cleanup_all(g, &st));
+}
+
+/// Off-by-default test hook (`[mod] quick_test_input = true`): every 500 ms reads and deletes
+/// `mods\\viper_lfr.quicktest` and runs its lines through the functions the key and the menu call:
+/// `call` (the call key), `callwp` (call to the waypoint), `dismiss`, `dump`, `wp <x> <y>`.
+fn run_quick_test(g: &Game<'_>, state: &Shared) {
+    let dir = sys::exe_dir();
+    if dir.is_empty() {
+        return;
+    }
+    let path = sys::WidePath::join(&[&dir], "mods\\viper_lfr.quicktest");
+    let Some(bytes) = sys::read_file(&path, 4096) else { return };
+    let _ = sys::delete_file(&path);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        viper::log!("LFR: quicktest {line}");
+        let mut w = line.split_whitespace();
+        let r = match (w.next(), w.next(), w.next()) {
+            (Some("call"), _, _) => call911::dial(g, state, call911::CallTarget::PlayerLocation),
+            (Some("callwp"), _, _) => call911::dial(g, state, call911::CallTarget::MapWaypoint),
+            (Some("dismiss"), _, _) => {
+                call911::cleanup_dispatch(g, state, true);
+                Ok(())
+            }
+            (Some("dump"), _, _) => {
+                call911::dump(g, state);
+                Ok(())
+            }
+            (Some("wp"), Some(x), Some(y)) => match (x.parse::<f32>(), y.parse::<f32>()) {
+                (Ok(x), Ok(y)) => g.set_waypoint(viper::Vec3::new(x, y, 0.0)),
+                _ => Ok(()),
+            },
+            _ => {
+                viper::log!("LFR: quicktest: unknown line");
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            viper::log!("LFR: quicktest {line}: {e:?}");
+        }
+    }
 }
 
 /// Switches a feature group on or off, cleaning up what it had running, and saves.

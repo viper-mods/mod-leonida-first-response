@@ -1,14 +1,16 @@
 //! Call 911: dial 911 to send police to your location or to your map waypoint (a distraction).
 //!
-//! - Calling 911 is never a crime by itself (no wanted stars on dial).
-//! - Units spawn 80–140 m away and drive to the reported scene.
-//! - On arrival (`<= 25 m`), officers dismount and inspect the area for ~9 s:
+//! - Calling 911 never gives the caller a wanted level (not on dial, not after the visit).
+//! - Units spawn on a road 60–150 m from the reported scene (next to traffic or parked cars, so
+//!   on a street) and drive there, in legs of at most 150 m (the game's drive task ignores far
+//!   targets). A unit that stops making progress is moved to a closer street, then its officers
+//!   run the rest of the way.
+//! - The call counts as answered only once a unit is really on scene (`<= 25 m`); officers then
+//!   get out and inspect the area for ~9 s:
 //!   - **Real threat present**: any hostile / combat / armed non-cop criminal within 35 m is
 //!     engaged while the player is left alone.
-//!   - **Distraction / caller left**: the caller is `> 35 m` from the scene and nothing is found:
-//!     officers clear the scene, no wanted level.
-//!   - **False 911 report**: with the False Report Penalty on (default), nothing found and the caller
-//!     still around (`< 30 m`) with 0 wanted stars: one wanted star. Never while on duty.
+//!   - **Nothing found**: officers clear the scene and drive off.
+//! - Pressing the call key again within a few seconds sends the call to your map waypoint.
 //! - On duty, a call to your own location radios for a Local Patrol backup unit instead.
 
 use alloc::format;
@@ -27,14 +29,31 @@ const DEFAULT_COOLDOWN_IDX: usize = 0; // 15s
 
 const TICK_INTERVAL_MS: u64 = 500;
 
-const SPAWN_MIN_DIST_M: f32 = 80.0;
-const SPAWN_MAX_DIST_M: f32 = 140.0;
+/// Units spawn this far from the scene, on a road.
+const SPAWN_MIN_DIST_M: f32 = 60.0;
+const SPAWN_MAX_DIST_M: f32 = 150.0;
+/// A scene farther than this from the player isn't loaded: units start near the player instead
+/// and drive there leg by leg.
+const LOADED_RADIUS_M: f32 = 300.0;
 const ARRIVAL_RADIUS_M: f32 = 25.0;
 const THREAT_SCAN_RADIUS_M: f32 = 35.0;
-const FALSE_REPORT_CALLER_RADIUS_M: f32 = 30.0;
 const DISTRACTION_AWAY_RADIUS_M: f32 = 35.0;
 
-const APPROACH_TIMEOUT_MS: u64 = 30_000;
+/// Drive legs (the drive task ignores far targets).
+const DRIVE_LEG_M: f32 = 150.0;
+/// The driver's order is given again this often (a dropped task, the next leg).
+const DRIVE_REORDER_MS: u64 = 4_000;
+/// No progress (closer by `PROGRESS_STEP_M`) for this long: the unit is stuck.
+const STUCK_MS: u64 = 15_000;
+const PROGRESS_STEP_M: f32 = 5.0;
+/// A stuck unit is moved to a closer road this many times, then its officers go on foot.
+const MAX_REPOSITIONS: u32 = 1;
+/// Pressing the call key again this soon sends the call to the map waypoint.
+const REROUTE_WINDOW_MS: u64 = 3_000;
+/// The call is given up when no unit got there: this long plus `GIVE_UP_MS_PER_M` per metre.
+const GIVE_UP_BASE_MS: u64 = 90_000;
+const GIVE_UP_MS_PER_M: u64 = 150;
+
 const INVESTIGATION_WINDOW_MS: u64 = 9_000;
 const COMBAT_CLEAR_GRACE_MS: u64 = 6_000;
 const UNIT_DESPAWN_GRACE_MS: u64 = 20_000;
@@ -52,7 +71,6 @@ fn is_leo_model(hash: u64) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Call911Config {
-    pub false_report_penalty: bool,
     pub units_per_call: u8,
     pub cooldown_idx: usize,
 }
@@ -60,7 +78,6 @@ pub struct Call911Config {
 impl Default for Call911Config {
     fn default() -> Self {
         Self {
-            false_report_penalty: true,
             units_per_call: 1,
             cooldown_idx: DEFAULT_COOLDOWN_IDX,
         }
@@ -104,6 +121,8 @@ pub enum ClearReason {
     CallerLeft,
     NothingFound,
     ThreatNeutralized,
+    /// No unit got through (stuck or gone) in time.
+    NoUnitArrived,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +133,7 @@ pub enum DispatchPhase {
         scene: Vec3,
         dispatched_ms: u64,
         closest_dist_m: f32,
+        give_up_ms: u64,
     },
     Investigating {
         target_kind: CallTarget,
@@ -124,10 +144,6 @@ pub enum DispatchPhase {
         scene: Vec3,
         last_threat_ms: u64,
         threats_seen: u32,
-    },
-    FalseReport {
-        scene: Vec3,
-        triggered_ms: u64,
     },
     Cleared {
         scene: Vec3,
@@ -141,7 +157,6 @@ pub enum DispatchAction {
     None,
     ArriveAndInvestigate,
     EngageThreat { first_contact: bool },
-    TriggerFalseReport,
     ClearScene(ClearReason),
     CleanupUnits,
 }
@@ -178,14 +193,30 @@ impl DispatchMachine {
         }
     }
 
-    pub fn start_call(&mut self, now_ms: u64, target_kind: CallTarget, scene: Vec3, initial_dist_m: f32) {
+    /// `drive_dist_m`: how far the units have to drive (it sets when the call is given up).
+    pub fn start_call(&mut self, now_ms: u64, target_kind: CallTarget, scene: Vec3, drive_dist_m: f32) {
         self.last_call_ms = Some(now_ms);
         self.phase = DispatchPhase::EnRoute {
             target_kind,
             scene,
             dispatched_ms: now_ms,
-            closest_dist_m: initial_dist_m,
+            closest_dist_m: drive_dist_m,
+            give_up_ms: GIVE_UP_BASE_MS + drive_dist_m.max(0.0) as u64 * GIVE_UP_MS_PER_M,
         };
+    }
+
+    /// A call to the player's location made `within_ms` ago that units are still driving to.
+    pub fn fresh_location_call(&self, now_ms: u64, within_ms: u64) -> bool {
+        matches!(
+            self.phase,
+            DispatchPhase::EnRoute { target_kind: CallTarget::PlayerLocation, dispatched_ms, .. }
+                if now_ms.saturating_sub(dispatched_ms) <= within_ms
+        )
+    }
+
+    /// Lets the next call through at once (a re-route of the call just made).
+    pub fn clear_cooldown(&mut self) {
+        self.last_call_ms = None;
     }
 
     pub fn dismiss(&mut self) {
@@ -198,7 +229,6 @@ impl DispatchMachine {
             DispatchPhase::EnRoute { scene, .. }
             | DispatchPhase::Investigating { scene, .. }
             | DispatchPhase::EngagingCriminal { scene, .. }
-            | DispatchPhase::FalseReport { scene, .. }
             | DispatchPhase::Cleared { scene, .. } => Some(scene),
         }
     }
@@ -211,12 +241,12 @@ impl DispatchMachine {
             }
             DispatchPhase::Investigating { .. } => String::from("Dispatch: Investigating"),
             DispatchPhase::EngagingCriminal { .. } => String::from("Dispatch: Engaging Hostile"),
-            DispatchPhase::FalseReport { .. } => String::from("Dispatch: False Report (1*)"),
             DispatchPhase::Cleared { .. } => String::from("Dispatch: Cleared"),
         }
     }
 
-    /// Advances the dispatch lifecycle by one tick using pure inputs.
+    /// Advances the dispatch lifecycle by one tick using pure inputs. Nothing here ever gives the
+    /// caller a wanted level.
     pub fn step(
         &mut self,
         now_ms: u64,
@@ -224,8 +254,6 @@ impl DispatchMachine {
         closest_unit_dist_m: f32,
         threat_found: bool,
         caller_dist_m: f32,
-        caller_wanted_level: u32,
-        cfg: Call911Config,
     ) -> DispatchAction {
         match self.phase {
             DispatchPhase::Idle => DispatchAction::None,
@@ -234,14 +262,15 @@ impl DispatchMachine {
                 target_kind,
                 scene,
                 dispatched_ms,
+                give_up_ms,
                 ..
             } => {
                 if !any_unit_alive {
                     self.phase = DispatchPhase::Idle;
                     return DispatchAction::CleanupUnits;
                 }
-                let elapsed = now_ms.saturating_sub(dispatched_ms);
-                if closest_unit_dist_m <= ARRIVAL_RADIUS_M || elapsed >= APPROACH_TIMEOUT_MS {
+                // Answered only when a unit is really there.
+                if closest_unit_dist_m <= ARRIVAL_RADIUS_M {
                     self.phase = DispatchPhase::Investigating {
                         target_kind,
                         scene,
@@ -249,11 +278,20 @@ impl DispatchMachine {
                     };
                     return DispatchAction::ArriveAndInvestigate;
                 }
+                if now_ms.saturating_sub(dispatched_ms) >= give_up_ms {
+                    self.phase = DispatchPhase::Cleared {
+                        scene,
+                        cleared_ms: now_ms,
+                        reason: ClearReason::NoUnitArrived,
+                    };
+                    return DispatchAction::ClearScene(ClearReason::NoUnitArrived);
+                }
                 self.phase = DispatchPhase::EnRoute {
                     target_kind,
                     scene,
                     dispatched_ms,
                     closest_dist_m: closest_unit_dist_m,
+                    give_up_ms,
                 };
                 DispatchAction::None
             }
@@ -276,16 +314,6 @@ impl DispatchMachine {
                     };
                 }
                 if now_ms.saturating_sub(arrived_ms) >= INVESTIGATION_WINDOW_MS {
-                    if cfg.false_report_penalty
-                        && caller_dist_m < FALSE_REPORT_CALLER_RADIUS_M
-                        && caller_wanted_level == 0
-                    {
-                        self.phase = DispatchPhase::FalseReport {
-                            scene,
-                            triggered_ms: now_ms,
-                        };
-                        return DispatchAction::TriggerFalseReport;
-                    }
                     let reason = if caller_dist_m > DISTRACTION_AWAY_RADIUS_M {
                         ClearReason::CallerLeft
                     } else {
@@ -327,14 +355,6 @@ impl DispatchMachine {
                         reason: ClearReason::ThreatNeutralized,
                     };
                     return DispatchAction::ClearScene(ClearReason::ThreatNeutralized);
-                }
-                DispatchAction::None
-            }
-
-            DispatchPhase::FalseReport { triggered_ms, .. } => {
-                if !any_unit_alive || now_ms.saturating_sub(triggered_ms) >= UNIT_DESPAWN_GRACE_MS {
-                    self.phase = DispatchPhase::Idle;
-                    return DispatchAction::CleanupUnits;
                 }
                 DispatchAction::None
             }
@@ -387,6 +407,13 @@ pub struct DispatchedUnit {
     pub officers: Vec<ScriptHandle>,
     blips: Vec<Blip>,
     dismounted: bool,
+    /// The closest this unit has been to the scene, and when it last got closer.
+    best_dist_m: f32,
+    progress_ms: u64,
+    last_order_ms: u64,
+    repositions: u32,
+    /// Parked at the street spot next to the scene: the unit is on scene.
+    parked: bool,
 }
 
 #[derive(Default)]
@@ -395,8 +422,130 @@ pub struct Call911State {
     pub machine: DispatchMachine,
     pub units: Vec<DispatchedUnit>,
     scene_blip: Option<Blip>,
+    /// Where the cars drive: a street spot next to the scene (the scene itself may be off the
+    /// road network, where the drive task never starts). Officers walk the rest.
+    drive_target: Option<Vec3>,
     tick_task: Option<TaskId>,
     generation: u64,
+}
+
+// -------------------------------------------------------------------------------------------------
+// Where units start, and how they get there
+// -------------------------------------------------------------------------------------------------
+
+/// The end of the next drive leg from `from` toward `to`: `to` itself when it is close enough,
+/// else `DRIVE_LEG_M` along the straight line.
+pub(crate) fn next_leg_xy(from: Vec3, to: Vec3) -> (f32, f32) {
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let d2 = dx * dx + dy * dy;
+    let lim = DRIVE_LEG_M + 20.0;
+    if d2 <= lim * lim || d2 <= 1e-4 {
+        return (to.x, to.y);
+    }
+    let d = sqrt(d2);
+    (from.x + dx / d * DRIVE_LEG_M, from.y + dy / d * DRIVE_LEG_M)
+}
+
+fn sqrt(v: f32) -> f32 {
+    if v <= 0.0 {
+        return 0.0;
+    }
+    let mut x = if v > 1.0 { v * 0.5 } else { 1.0 };
+    for _ in 0..16 {
+        x = 0.5 * (x + v / x);
+    }
+    x
+}
+
+/// Picks the road candidate whose distance from the centre is closest to `ideal_m`, inside
+/// `[min_m, max_m]` and at least `keep_away_m` from `avoid` (the player: no unit appears right
+/// next to them) and 15 m from every spot in `used` (another unit's). Candidates are (position, heading) of cars already in the world.
+pub(crate) fn pick_road_spot(
+    candidates: &[(Vec3, f32)],
+    center: Vec3,
+    min_m: f32,
+    max_m: f32,
+    ideal_m: f32,
+    avoid: Vec3,
+    keep_away_m: f32,
+    used: &[Vec3],
+) -> Option<(Vec3, f32)> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|(p, _)| {
+            let d = p.distance(center);
+            d >= min_m && d <= max_m && p.distance(avoid) >= keep_away_m && used.iter().all(|u| p.distance(*u) >= 15.0)
+        })
+        .min_by(|a, b| {
+            let da = (a.0.distance(center) - ideal_m).abs();
+            let db = (b.0.distance(center) - ideal_m).abs();
+            da.partial_cmp(&db).unwrap_or(core::cmp::Ordering::Equal)
+        })
+}
+
+/// A spot on a street `min_m..max_m` from `center`: next to a car already there (traffic and
+/// parked cars stand on streets), 9 m behind it along its heading. `exclude`: our own cruisers.
+fn road_spot(
+    g: &Game<'_>,
+    center: Vec3,
+    min_m: f32,
+    max_m: f32,
+    avoid: Vec3,
+    keep_away_m: f32,
+    exclude: &[ScriptHandle],
+    used: &[Vec3],
+) -> Option<Vec3> {
+    let mut candidates = Vec::new();
+    for v in g.vehicles() {
+        if v.handle().is_ok_and(|h| exclude.contains(&h)) {
+            continue;
+        }
+        let (Ok(p), Ok(h)) = (v.position(), v.heading()) else { continue };
+        if p.distance(center) > max_m + 10.0 {
+            continue;
+        }
+        let back = util::forward_2d(h);
+        candidates.push((Vec3::new(p.x - back.x * 9.0, p.y - back.y * 9.0, p.z), h));
+        if candidates.len() >= 64 {
+            break;
+        }
+    }
+    let (p, _) = pick_road_spot(&candidates, center, min_m, max_m, (min_m + max_m) * 0.5, avoid, keep_away_m, used)?;
+    Some(Vec3::new(p.x, p.y, util::resolve_ground_z(g, p.x, p.y, p.z)))
+}
+
+/// Where a unit starts: on a street near the scene when the scene is loaded (near the player),
+/// else on a street near the player on the way there. Falls back to a point at a random angle.
+fn unit_start(g: &Game<'_>, scene: Vec3, me_pos: Vec3, salt: u64, ours: &[ScriptHandle], used: &[Vec3]) -> Vec3 {
+    let center = if me_pos.distance(scene) <= LOADED_RADIUS_M {
+        scene
+    } else {
+        let (x, y) = next_leg_xy(me_pos, scene);
+        Vec3::new(x, y, me_pos.z)
+    };
+    if let Some(p) = road_spot(g, center, SPAWN_MIN_DIST_M, SPAWN_MAX_DIST_M, me_pos, 35.0, ours, used) {
+        return p;
+    }
+    let span = SPAWN_MAX_DIST_M - SPAWN_MIN_DIST_M;
+    let dist = SPAWN_MIN_DIST_M + ((salt % 100) as f32 / 100.0) * span;
+    let angle = ((salt >> 8) % 360) as f32 * (core::f32::consts::PI / 180.0);
+    police::spawn_point(g, center, angle, dist)
+}
+
+/// Orders the unit's driver on toward the scene (the next leg).
+fn order_drive(g: &Game<'_>, vehicle: ScriptHandle, driver: ScriptHandle, scene: Vec3) {
+    let (Some(v), Some(d)) = (g.vehicle_from_handle(vehicle), g.ped_from_handle(driver).filter(is_alive)) else {
+        return;
+    };
+    let Ok(from) = v.position() else { return };
+    let (x, y) = next_leg_xy(from, scene);
+    let at = if x == scene.x && y == scene.y {
+        scene
+    } else {
+        Vec3::new(x, y, util::resolve_ground_z(g, x, y, from.z))
+    };
+    let _ = d.drive_to(&v, at, DRIVE_SPEED_MPS, DrivingStyle::NORMAL, 12.0);
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -404,6 +553,8 @@ pub struct Call911State {
 // -------------------------------------------------------------------------------------------------
 
 /// The `call_911` key / the menu. On duty, a call to your own location radios for backup instead.
+/// The key pressed again within a few seconds of a call to your location sends it to your map
+/// waypoint instead.
 pub fn dial(g: &Game<'_>, state: &Shared, target_kind: CallTarget) -> Result<()> {
     let (on_duty, duty_enabled, enabled) = {
         let st = state.borrow();
@@ -417,6 +568,17 @@ pub fn dial(g: &Game<'_>, state: &Shared, target_kind: CallTarget) -> Result<()>
         crate::feature_off(g, "Call 911");
         return Ok(());
     }
+    let now = g.now_ms();
+    let reroute = target_kind == CallTarget::PlayerLocation
+        && state.borrow().call911.machine.fresh_location_call(now, REROUTE_WINDOW_MS);
+    if reroute {
+        if g.waypoint().is_none() {
+            let _ = g.notify("911 Dispatch: Set a map waypoint to send the police there.");
+            return Ok(());
+        }
+        state.borrow_mut().call911.machine.clear_cooldown();
+        return dial_911(g, state, CallTarget::MapWaypoint);
+    }
     dial_911(g, state, target_kind)
 }
 
@@ -426,7 +588,6 @@ fn dial_911(g: &Game<'_>, state: &Shared, target_kind: CallTarget) -> Result<()>
         return Ok(());
     }
     let my_pos = me.position()?;
-    let my_heading = me.heading().unwrap_or(0.0);
     let now = g.now_ms();
 
     // Check the cooldown before clearing anything.
@@ -443,7 +604,7 @@ fn dial_911(g: &Game<'_>, state: &Shared, target_kind: CallTarget) -> Result<()>
         CallTarget::PlayerLocation => my_pos,
         CallTarget::MapWaypoint => {
             let Some((wx, wy)) = g.waypoint() else {
-                let _ = g.notify("911 Dispatch: Set a map waypoint first to place a distraction call.");
+                let _ = g.notify("911 Dispatch: Set a map waypoint first to send the police there.");
                 return Ok(());
             };
             Vec3::new(wx, wy, util::resolve_ground_z(g, wx, wy, my_pos.z))
@@ -453,15 +614,21 @@ fn dial_911(g: &Game<'_>, state: &Shared, target_kind: CallTarget) -> Result<()>
     // A new call replaces the previous one.
     cleanup_dispatch(g, state, false);
 
-    let (unit_count, generation, r1, r2) = {
+    let (unit_count, generation, r1, r2, call_key) = {
         let mut st = state.borrow_mut();
         let r1 = st.next_rand(now);
         let r2 = st.next_rand(r1);
+        let call_key = st.call_key.clone();
         let c = &mut st.call911;
         c.generation = c.generation.wrapping_add(1);
         let count = c.config.units_per_call.clamp(1, 2) as usize;
-        c.machine.start_call(now, target_kind, scene, 110.0);
-        (count, c.generation, r1, r2)
+        let drive = if my_pos.distance(scene) <= LOADED_RADIUS_M {
+            SPAWN_MAX_DIST_M
+        } else {
+            my_pos.distance(scene)
+        };
+        c.machine.start_call(now, target_kind, scene, drive);
+        (count, c.generation, r1, r2, call_key)
     };
 
     if let Ok(ab) = g.add_radius_blip(BlipType::RADIUS, scene, ARRIVAL_RADIUS_M) {
@@ -470,13 +637,21 @@ fn dial_911(g: &Game<'_>, state: &Shared, target_kind: CallTarget) -> Result<()>
         state.borrow_mut().call911.scene_blip = Some(ab);
     }
 
-    let target_desc = match target_kind {
-        CallTarget::PlayerLocation => "your location",
-        CallTarget::MapWaypoint => "reported waypoint",
-    };
-    let unit_str = if unit_count > 1 { "2 units" } else { "Unit" };
-    let _ = g.notify(&format!("911 Dispatch: {unit_str} en route to {target_desc}..."));
-    let _ = g.subtitle(&format!("911 Dispatch: {unit_str} responding to {target_desc}."), 4000);
+    let unit_str = if unit_count > 1 { "2 units" } else { "A patrol car" };
+    match target_kind {
+        CallTarget::PlayerLocation => {
+            let _ = g.subtitle(
+                &format!("911: {unit_str} is on the way to you. Press {call_key} again to send it to your map waypoint instead."),
+                4500,
+            );
+        }
+        CallTarget::MapWaypoint => {
+            let _ = g.subtitle(
+                &format!("911: {unit_str} is on the way to your waypoint ({}m away).", my_pos.distance(scene) as u32),
+                4500,
+            );
+        }
+    }
 
     let blips = UnitBlips {
         vehicle: Some("911 Police Unit"),
@@ -484,19 +659,38 @@ fn dial_911(g: &Game<'_>, state: &Shared, target_kind: CallTarget) -> Result<()>
         officer_style: BlipType::BLUE,
         officers_always: false,
     };
+    let ours: Vec<ScriptHandle> = state.borrow().police_vehicles();
+    // Cars drive to the street next to the scene (when the scene is loaded: a car parked or in
+    // traffic within 40 m marks one); officers walk the rest.
+    let drive_target = if my_pos.distance(scene) <= LOADED_RADIUS_M {
+        road_spot(g, scene, 0.0, 40.0, scene, 0.0, &ours, &[]).unwrap_or(scene)
+    } else {
+        scene
+    };
+    state.borrow_mut().call911.drive_target = Some(drive_target);
+    viper::log!("LFR: 911 cars drive to a spot {:.0}m from the scene", drive_target.distance(scene));
+    let mut used: Vec<Vec3> = Vec::new();
     for unit_idx in 0..unit_count {
         let salt = r1.wrapping_add((unit_idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95)) ^ r2;
-        let span = SPAWN_MAX_DIST_M - SPAWN_MIN_DIST_M;
-        let dist = SPAWN_MIN_DIST_M + ((salt % 100) as f32 / 100.0) * span;
-        let base_angle = my_heading + core::f32::consts::PI + if unit_idx == 0 { -0.35 } else { 0.55 };
-        let jitter = (((salt >> 8) % 80) as f32 - 40.0) * (core::f32::consts::PI / 180.0);
-        let spawn = police::spawn_point(g, scene, base_angle + jitter, dist);
+        let spawn = unit_start(g, scene, my_pos, salt, &ours, &used);
+        used.push(spawn);
 
         let mut spec = UnitSpec::new(g, false, salt, spawn, scene, blips);
+        let (x, y) = next_leg_xy(spawn, drive_target);
+        spec.target = Vec3::new(
+            x,
+            y,
+            if x == drive_target.x && y == drive_target.y { drive_target.z } else { util::resolve_ground_z(g, x, y, spawn.z) },
+        );
         spec.group = util::cop_group(g);
         spec.accuracy = 75;
         spec.drive_speed = DRIVE_SPEED_MPS;
         spec.on_foot_gait = Gait::Run;
+        viper::log!(
+            "LFR: 911 unit {unit_idx} starts {:.0}m from the scene ({:.0}m from the caller)",
+            spawn.distance(scene),
+            spawn.distance(my_pos)
+        );
 
         let st_wanted = state.clone();
         let st_done = state.clone();
@@ -504,13 +698,19 @@ fn dial_911(g: &Game<'_>, state: &Shared, target_kind: CallTarget) -> Result<()>
             g,
             spec,
             move || st_wanted.borrow().call911.generation == generation,
-            move |_, unit| {
+            move |g, unit| {
                 if !unit.officers.is_empty() || unit.vehicle.is_some() {
+                    let now = g.now_ms();
                     st_done.borrow_mut().call911.units.push(DispatchedUnit {
                         dismounted: unit.vehicle.is_none(),
                         vehicle: unit.vehicle,
                         officers: unit.officers,
                         blips: unit.blips,
+                        best_dist_m: f32::MAX,
+                        progress_ms: now,
+                        last_order_ms: now,
+                        repositions: 0,
+                        parked: false,
                     });
                 }
             },
@@ -651,14 +851,129 @@ fn order_officers_depart(g: &Game<'_>, state: &Shared) {
     }
 }
 
+/// Keeps the units moving while they drive to the scene: the next leg now and then, and a stuck
+/// unit moved to a closer street once, then its officers on foot.
+fn drive_units_on(g: &Game<'_>, state: &Shared, scene: Vec3, now: u64) {
+    let me_pos = g.player().ok().and_then(|p| p.position().ok()).unwrap_or(scene);
+    let ours = state.borrow().police_vehicles();
+    let n = state.borrow().call911.units.len();
+    for i in 0..n {
+        let (vehicle, officers, dismounted) = {
+            let st = state.borrow();
+            let u = &st.call911.units[i];
+            (u.vehicle, u.officers.clone(), u.dismounted)
+        };
+        if dismounted || state.borrow().call911.units[i].parked {
+            continue;
+        }
+        let Some(&driver) = officers.first() else { continue };
+        let veh = vehicle.and_then(|h| g.vehicle_from_handle(h));
+        let Some(veh) = veh else {
+            // The cruiser is gone: whoever is left runs there.
+            for &oh in &officers {
+                if let Some(p) = g.ped_from_handle(oh).filter(is_alive) {
+                    let _ = p.go_to(scene, Gait::Run);
+                }
+            }
+            state.borrow_mut().call911.units[i].dismounted = true;
+            continue;
+        };
+        let dist = veh.position().map(|p| p.distance(scene)).unwrap_or(f32::MAX);
+        let target = state.borrow().call911.drive_target.unwrap_or(scene);
+        let speed = veh.speed().unwrap_or(0.0);
+
+        // At the street spot next to the scene: the unit is on scene (the officers get out and
+        // walk over when the call is answered).
+        let at_target = veh.position().map(|p| p.distance(target)).unwrap_or(f32::MAX) <= 15.0;
+        if at_target {
+            viper::log!("LFR: 911 unit {i} parked {:.0}m from the scene", dist);
+            let _ = veh.entity().set_velocity(Vec3::new(0.0, 0.0, 0.0));
+            state.borrow_mut().call911.units[i].parked = true;
+            continue;
+        }
+
+        let (stuck, reorder, repositions) = {
+            let mut st = state.borrow_mut();
+            let u = &mut st.call911.units[i];
+            if dist + PROGRESS_STEP_M < u.best_dist_m {
+                u.best_dist_m = dist;
+                u.progress_ms = now;
+            }
+            // Giving the drive task again restarts it: only when standing, or to move a far
+            // trip on to its next leg.
+            let since = now.saturating_sub(u.last_order_ms);
+            let reorder = (speed < 1.0 && since >= DRIVE_REORDER_MS) || (dist > DRIVE_LEG_M + 20.0 && since >= 10_000);
+            if reorder {
+                u.last_order_ms = now;
+            }
+            (now.saturating_sub(u.progress_ms) >= STUCK_MS, reorder, u.repositions)
+        };
+
+        if stuck && repositions < MAX_REPOSITIONS {
+            // Closer, on a street: 40-90 m from the scene, out of the caller's sight line.
+            let spot = road_spot(g, scene, 40.0, 90.0, me_pos, 35.0, &ours, &[]);
+            if let Some(spot) = spot {
+                let _ = veh.entity().set_position(spot);
+                let _ = veh.entity().set_heading(util::heading_toward(spot, scene));
+                viper::log!("LFR: 911 unit {i} was stuck {:.0}m out; moved to a street {:.0}m from the scene", dist, spot.distance(scene));
+            } else {
+                viper::log!("LFR: 911 unit {i} was stuck {:.0}m out; no street spot nearer, officers go on foot", dist);
+                go_on_foot(g, state, vehicle, &officers, scene);
+            }
+            let mut st = state.borrow_mut();
+            let u = &mut st.call911.units[i];
+            u.repositions += 1;
+            u.progress_ms = now;
+            u.best_dist_m = f32::MAX;
+            if spot.is_none() {
+                u.dismounted = true;
+                continue;
+            }
+            drop(st);
+            if let Some(h) = vehicle {
+                order_drive(g, h, driver, target);
+            }
+            continue;
+        }
+        if stuck {
+            viper::log!("LFR: 911 unit {i} still stuck {:.0}m out; officers go on foot", dist);
+            go_on_foot(g, state, vehicle, &officers, scene);
+            let mut st = state.borrow_mut();
+            let u = &mut st.call911.units[i];
+            u.dismounted = true;
+            u.progress_ms = now;
+            continue;
+        }
+        if reorder {
+            if let Some(h) = vehicle {
+                order_drive(g, h, driver, target);
+            }
+        }
+    }
+}
+
+/// Gets a unit's officers out and sends them running to the scene.
+fn go_on_foot(g: &Game<'_>, state: &Shared, vehicle: Option<ScriptHandle>, officers: &[ScriptHandle], scene: Vec3) {
+    police::dismount(g, vehicle, officers);
+    let st2 = state.clone();
+    g.after(1200, move |g| {
+        for oh in officer_handles(&st2) {
+            if let Some(p) = g.ped_from_handle(oh).filter(is_alive) {
+                if p.vehicle().ok().flatten().is_none() {
+                    let _ = p.go_to(scene, Gait::Run);
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
 fn tick_dispatch(g: &Game<'_>, state: &Shared) -> Result<Flow> {
     let now = g.now_ms();
-    let (phase, mut cfg, unit_count, on_duty) = {
+    let (phase, unit_count) = {
         let st = state.borrow();
-        (st.call911.machine.phase, st.call911.config, st.call911.units.len(), st.on_duty)
+        (st.call911.machine.phase, st.call911.units.len())
     };
-    // No false report penalty for an officer on duty.
-    cfg.false_report_penalty &= !on_duty;
 
     let Some(scene) = state.borrow().call911.machine.scene() else {
         state.borrow_mut().call911.tick_task = None;
@@ -672,6 +987,10 @@ fn tick_dispatch(g: &Game<'_>, state: &Shared) -> Result<Flow> {
                 return Ok(Flow::Continue);
             }
         }
+    }
+
+    if matches!(phase, DispatchPhase::EnRoute { .. }) {
+        drive_units_on(g, state, scene, now);
     }
 
     // Closest live unit to the scene.
@@ -691,6 +1010,9 @@ fn tick_dispatch(g: &Game<'_>, state: &Shared) -> Result<Flow> {
             }
             if unit_alive {
                 any_unit_alive = true;
+                if unit.parked {
+                    closest_dist = closest_dist.min(ARRIVAL_RADIUS_M);
+                }
                 if let Some(pos) = unit
                     .vehicle
                     .and_then(|vh| g.vehicle_from_handle(vh))
@@ -712,13 +1034,11 @@ fn tick_dispatch(g: &Game<'_>, state: &Shared) -> Result<Flow> {
         _ => None,
     };
 
-    let (caller_dist, caller_wanted) = match g.player() {
-        Ok(me) => (
-            me.position().map(|p| p.distance(scene)).unwrap_or(f32::MAX),
-            me.wanted_level().unwrap_or(0),
-        ),
-        Err(_) => (f32::MAX, 0),
-    };
+    let caller_dist = g
+        .player()
+        .ok()
+        .and_then(|me| me.position().ok())
+        .map_or(f32::MAX, |p| p.distance(scene));
 
     let action = state.borrow_mut().call911.machine.step(
         now,
@@ -726,14 +1046,13 @@ fn tick_dispatch(g: &Game<'_>, state: &Shared) -> Result<Flow> {
         closest_dist,
         nearest_criminal.is_some(),
         caller_dist,
-        caller_wanted,
-        cfg,
     );
 
     match action {
         DispatchAction::None => {}
         DispatchAction::ArriveAndInvestigate => {
-            let _ = g.notify("911 Dispatch: Police arrived on scene — inspecting area...");
+            let _ = g.notify("911 Dispatch: Police are on scene, checking the area...");
+            viper::log!("LFR: 911 unit on scene ({closest_dist:.0}m from the reported spot)");
             order_units_dismount_and_inspect(g, state, scene);
         }
         DispatchAction::EngageThreat { first_contact } => {
@@ -744,20 +1063,14 @@ fn tick_dispatch(g: &Game<'_>, state: &Shared) -> Result<Flow> {
                 order_officers_engage(g, &officers, target_h);
             }
         }
-        DispatchAction::TriggerFalseReport => {
-            if let Ok(me) = g.player() {
-                let _ = me.set_wanted_level(1);
-            }
-            let msg = "False 911 report! Officers issued a 1-star wanted level.";
-            let _ = g.notify(msg);
-            let _ = g.subtitle(msg, 5000);
-        }
         DispatchAction::ClearScene(reason) => {
             let _ = g.notify(match reason {
-                ClearReason::CallerLeft => "911 Dispatch: Nothing found at scene — units clearing.",
-                ClearReason::NothingFound => "911 Dispatch: Scene inspected, no threats found — units clearing.",
+                ClearReason::CallerLeft => "911 Dispatch: Nothing found at the scene — units clearing.",
+                ClearReason::NothingFound => "911 Dispatch: Scene checked, no threats found — units clearing.",
                 ClearReason::ThreatNeutralized => "911 Dispatch: Area secured — officers clearing scene.",
+                ClearReason::NoUnitArrived => "911 Dispatch: Units couldn't get through. Call again.",
             });
+            viper::log!("LFR: 911 call cleared ({reason:?}), closest unit {closest_dist:.0}m");
             let blip = state.borrow_mut().call911.scene_blip.take();
             if let Some(sb) = blip {
                 let _ = g.remove_blip(sb);
@@ -773,6 +1086,47 @@ fn tick_dispatch(g: &Game<'_>, state: &Shared) -> Result<Flow> {
     Ok(Flow::Continue)
 }
 
+/// One log line about the call: phase, each unit's distance to the scene, the caller's stars
+/// (test hook `dump`).
+pub fn dump(g: &Game<'_>, state: &Shared) {
+    let st = state.borrow();
+    let scene = st.call911.machine.scene();
+    let me = g.player().ok();
+    let wanted = me.as_ref().and_then(|m| m.wanted_level().ok()).unwrap_or(0);
+    let me_pos = me.as_ref().and_then(|m| m.position().ok());
+    let mut units = String::new();
+    for (i, u) in st.call911.units.iter().enumerate() {
+        let veh = u.vehicle.and_then(|h| g.vehicle_from_handle(h));
+        let vpos = veh.as_ref().and_then(|v| v.position().ok());
+        let speed = veh.as_ref().and_then(|v| v.speed().ok()).unwrap_or(0.0);
+        let alive = u.officers.iter().filter(|&&h| g.ped_from_handle(h).filter(is_alive).is_some()).count();
+        let on_foot = u
+            .officers
+            .iter()
+            .filter(|&&h| g.ped_from_handle(h).is_some_and(|p| p.vehicle().ok().flatten().is_none()))
+            .count();
+        let d = match (vpos, scene) {
+            (Some(p), Some(s)) => p.distance(s),
+            _ => -1.0,
+        };
+        units.push_str(&format!(
+            " [unit {i}: car={} dist={d:.0}m speed={speed:.1} officers_alive={alive} on_foot={on_foot} repositions={} dismounted={}]",
+            veh.is_some(),
+            u.repositions,
+            u.dismounted
+        ));
+    }
+    viper::log!(
+        "LFR: dump 911 {} scene={:?} caller_dist={:.0}m caller_wanted={wanted}{units}",
+        st.call911.machine.status_label(),
+        scene,
+        match (me_pos, scene) {
+            (Some(a), Some(b)) => a.distance(b),
+            _ => -1.0,
+        }
+    );
+}
+
 /// Cancels the active call and deletes its units.
 pub fn cleanup_dispatch(g: &Game<'_>, state: &Shared, notify: bool) {
     let (units, scene_blip, task_id) = {
@@ -780,6 +1134,7 @@ pub fn cleanup_dispatch(g: &Game<'_>, state: &Shared, notify: bool) {
         let c = &mut st.call911;
         c.generation = c.generation.wrapping_add(1);
         c.machine.dismiss();
+        c.drive_target = None;
         (core::mem::take(&mut c.units), c.scene_blip.take(), c.tick_task.take())
     };
     if let Some(id) = task_id {
@@ -804,112 +1159,143 @@ mod tests {
     #[test]
     fn lifecycle_idle_enroute_investigating_engaging_then_cleared() {
         let mut dm = DispatchMachine::default();
-        let cfg = Call911Config::default();
         let scene = Vec3::new(100.0, 200.0, 10.0);
 
         assert_eq!(dm.phase, DispatchPhase::Idle);
-        assert!(dm.can_dial(1_000, cfg).is_ok());
+        assert!(dm.can_dial(1_000, Call911Config::default()).is_ok());
 
         // Place call — never triggers wanted or immediate arrival.
         dm.start_call(1_000, CallTarget::PlayerLocation, scene, 110.0);
         assert!(matches!(dm.phase, DispatchPhase::EnRoute { .. }));
 
         // Still approaching (60m away).
-        let a1 = dm.step(5_000, true, 60.0, false, 5.0, 0, cfg);
+        let a1 = dm.step(5_000, true, 60.0, false, 5.0);
         assert_eq!(a1, DispatchAction::None);
         assert_eq!(dm.status_label(), "Dispatch: En Route (60m)");
 
         // Arrives within 25m -> Investigating.
-        let a2 = dm.step(10_000, true, 22.0, false, 5.0, 0, cfg);
+        let a2 = dm.step(10_000, true, 22.0, false, 5.0);
         assert_eq!(a2, DispatchAction::ArriveAndInvestigate);
         assert!(matches!(dm.phase, DispatchPhase::Investigating { .. }));
 
         // Threat spotted during investigation -> EngagingCriminal!
-        let a3 = dm.step(13_000, true, 12.0, true, 5.0, 0, cfg);
+        let a3 = dm.step(13_000, true, 12.0, true, 5.0);
         assert_eq!(a3, DispatchAction::EngageThreat { first_contact: true });
         assert!(matches!(dm.phase, DispatchPhase::EngagingCriminal { .. }));
 
         // Threat still active -> keeps engaging.
-        let a4 = dm.step(16_000, true, 10.0, true, 5.0, 0, cfg);
+        let a4 = dm.step(16_000, true, 10.0, true, 5.0);
         assert_eq!(a4, DispatchAction::EngageThreat { first_contact: false });
 
         // Threat neutralized -> waits grace window, then clears scene.
-        let a5 = dm.step(20_000, true, 10.0, false, 5.0, 0, cfg);
+        let a5 = dm.step(20_000, true, 10.0, false, 5.0);
         assert_eq!(a5, DispatchAction::None);
-        let a6 = dm.step(22_500, true, 10.0, false, 5.0, 0, cfg);
+        let a6 = dm.step(22_500, true, 10.0, false, 5.0);
         assert_eq!(a6, DispatchAction::ClearScene(ClearReason::ThreatNeutralized));
         assert!(matches!(dm.phase, DispatchPhase::Cleared { .. }));
 
         // Despawn grace expires -> CleanupUnits & Idle.
-        let a7 = dm.step(43_000, true, 10.0, false, 5.0, 0, cfg);
+        let a7 = dm.step(43_000, true, 10.0, false, 5.0);
         assert_eq!(a7, DispatchAction::CleanupUnits);
         assert_eq!(dm.phase, DispatchPhase::Idle);
     }
 
     #[test]
-    fn false_report_triggers_one_star_when_caller_stays_with_no_threat() {
+    fn caller_staying_at_an_empty_scene_never_gets_a_wanted_level() {
         let mut dm = DispatchMachine::default();
-        let cfg = Call911Config::default(); // false_report_penalty = true
         let scene = Vec3::new(0.0, 0.0, 0.0);
 
         dm.start_call(1_000, CallTarget::PlayerLocation, scene, 100.0);
+        assert_eq!(dm.step(6_000, true, 20.0, false, 8.0), DispatchAction::ArriveAndInvestigate);
+        assert_eq!(dm.step(14_000, true, 10.0, false, 8.0), DispatchAction::None);
+        // Nothing found with the caller right there: the units just clear (there is no penalty action).
         assert_eq!(
-            dm.step(6_000, true, 20.0, false, 8.0, 0, cfg),
-            DispatchAction::ArriveAndInvestigate
-        );
-
-        // Before 9s investigation window finishes -> still investigating.
-        assert_eq!(
-            dm.step(14_000, true, 10.0, false, 8.0, 0, cfg),
-            DispatchAction::None
-        );
-
-        // After 9s investigation window with caller < 30m and 0 wanted -> FalseReport!
-        assert_eq!(
-            dm.step(15_500, true, 10.0, false, 12.0, 0, cfg),
-            DispatchAction::TriggerFalseReport
-        );
-        assert!(matches!(dm.phase, DispatchPhase::FalseReport { .. }));
-    }
-
-    #[test]
-    fn false_report_toggle_off_clears_without_wanted_level() {
-        let mut dm = DispatchMachine::default();
-        let cfg = Call911Config {
-            false_report_penalty: false,
-            ..Call911Config::default()
-        };
-        let scene = Vec3::new(0.0, 0.0, 0.0);
-
-        dm.start_call(1_000, CallTarget::PlayerLocation, scene, 100.0);
-        assert_eq!(
-            dm.step(6_000, true, 18.0, false, 5.0, 0, cfg),
-            DispatchAction::ArriveAndInvestigate
-        );
-
-        // Caller stayed right at the scene, but False Report Penalty is OFF -> Cleared, no star!
-        assert_eq!(
-            dm.step(16_000, true, 10.0, false, 5.0, 0, cfg),
+            dm.step(15_500, true, 10.0, false, 5.0),
             DispatchAction::ClearScene(ClearReason::NothingFound)
         );
         assert!(matches!(dm.phase, DispatchPhase::Cleared { .. }));
     }
 
     #[test]
+    fn units_far_away_never_count_as_arrived() {
+        let mut dm = DispatchMachine::default();
+        let scene = Vec3::new(0.0, 0.0, 0.0);
+        dm.start_call(1_000, CallTarget::PlayerLocation, scene, 150.0);
+        // A minute in and still 80 m out: still en route (the old 30 s timeout declared arrival here).
+        assert_eq!(dm.step(61_000, true, 80.0, false, 2.0), DispatchAction::None);
+        assert!(matches!(dm.phase, DispatchPhase::EnRoute { .. }));
+        assert_eq!(dm.status_label(), "Dispatch: En Route (80m)");
+        // Arrives for real.
+        assert_eq!(dm.step(65_000, true, 24.0, false, 2.0), DispatchAction::ArriveAndInvestigate);
+    }
+
+    #[test]
+    fn a_call_nobody_reaches_is_given_up_without_a_penalty() {
+        let mut dm = DispatchMachine::default();
+        let scene = Vec3::new(0.0, 0.0, 0.0);
+        dm.start_call(0, CallTarget::PlayerLocation, scene, 150.0);
+        let limit = GIVE_UP_BASE_MS + 150 * GIVE_UP_MS_PER_M;
+        assert_eq!(dm.step(limit - 1, true, 300.0, false, 2.0), DispatchAction::None);
+        assert_eq!(
+            dm.step(limit, true, 300.0, false, 2.0),
+            DispatchAction::ClearScene(ClearReason::NoUnitArrived)
+        );
+        // A far waypoint gets more time.
+        dm.start_call(0, CallTarget::MapWaypoint, scene, 1_000.0);
+        assert_eq!(dm.step(limit, true, 600.0, false, 900.0), DispatchAction::None);
+    }
+
+    #[test]
+    fn pressing_again_soon_reroutes_only_a_fresh_location_call() {
+        let mut dm = DispatchMachine::default();
+        let scene = Vec3::new(0.0, 0.0, 0.0);
+        dm.start_call(10_000, CallTarget::PlayerLocation, scene, 150.0);
+        assert!(dm.fresh_location_call(12_000, REROUTE_WINDOW_MS));
+        assert!(!dm.fresh_location_call(14_000, REROUTE_WINDOW_MS));
+        dm.start_call(20_000, CallTarget::MapWaypoint, scene, 150.0);
+        assert!(!dm.fresh_location_call(20_500, REROUTE_WINDOW_MS));
+        dm.clear_cooldown();
+        assert!(dm.can_dial(20_600, Call911Config::default()).is_ok());
+    }
+
+    #[test]
+    fn drive_legs_and_road_spots() {
+        let from = Vec3::new(0.0, 0.0, 0.0);
+        assert_eq!(next_leg_xy(from, Vec3::new(120.0, 0.0, 0.0)), (120.0, 0.0));
+        let (x, y) = next_leg_xy(from, Vec3::new(0.0, 1_000.0, 0.0));
+        assert!(x.abs() < 0.01 && (y - DRIVE_LEG_M).abs() < 0.5);
+
+        let center = Vec3::new(0.0, 0.0, 0.0);
+        let cands = [
+            (Vec3::new(30.0, 0.0, 0.0), 0.0),   // too close to the scene
+            (Vec3::new(100.0, 0.0, 0.0), 0.0),  // ideal, but next to the player
+            (Vec3::new(0.0, 110.0, 0.0), 0.0),  // good
+            (Vec3::new(0.0, -149.0, 0.0), 0.0), // in range, less ideal
+            (Vec3::new(400.0, 0.0, 0.0), 0.0),  // too far
+        ];
+        let player = Vec3::new(95.0, 0.0, 0.0);
+        let best = pick_road_spot(&cands, center, 60.0, 150.0, 105.0, player, 35.0, &[]);
+        assert_eq!(best.map(|b| b.0), Some(Vec3::new(0.0, 110.0, 0.0)));
+        // A second unit keeps 15 m away from the first one's spot.
+        let second = pick_road_spot(&cands, center, 60.0, 150.0, 105.0, player, 35.0, &[Vec3::new(0.0, 112.0, 0.0)]);
+        assert_eq!(second.map(|b| b.0), Some(Vec3::new(0.0, -149.0, 0.0)));
+        assert_eq!(pick_road_spot(&[], center, 60.0, 150.0, 105.0, player, 35.0, &[]), None);
+    }
+
+    #[test]
     fn distraction_call_or_caller_left_clears_without_wanted_level() {
         let mut dm = DispatchMachine::default();
-        let cfg = Call911Config::default(); // false_report_penalty = true
         let waypoint_scene = Vec3::new(500.0, 500.0, 10.0);
 
         dm.start_call(2_000, CallTarget::MapWaypoint, waypoint_scene, 120.0);
         assert_eq!(
-            dm.step(10_000, true, 24.0, false, 180.0, 0, cfg),
+            dm.step(10_000, true, 24.0, false, 180.0),
             DispatchAction::ArriveAndInvestigate
         );
 
         // Investigation finishes with caller 180m away (> 35m) -> Cleared (CallerLeft), NO wanted!
         assert_eq!(
-            dm.step(19_500, true, 15.0, false, 180.0, 0, cfg),
+            dm.step(19_500, true, 15.0, false, 180.0),
             DispatchAction::ClearScene(ClearReason::CallerLeft)
         );
         assert!(matches!(
