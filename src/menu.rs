@@ -118,12 +118,12 @@ impl LfrMenu {
                     ),
                 MainItem::Call911 => Row::submenu("Call 911")
                     .detail(if st.call911.units.is_empty() {
-                        String::from("Alt+9")
+                        st.call_key.clone()
                     } else {
                         format!("{} unit(s)", st.call911.units.len())
                     })
                     .description(
-                        "Dial 911 as a civilian: police come to you or your map waypoint. On duty, Alt+9 calls backup.",
+                        format!("Dial 911 as a civilian: police come to you or your map waypoint. On duty, {} calls backup.", st.call_key),
                     ),
                 MainItem::Features => Row::submenu("Features").description(
                     "Switch the Law Enforcement and Call 911 parts of LFR on or off.",
@@ -232,7 +232,7 @@ impl LfrMenu {
             Row::action("Call Local Patrol Unit (2 Officers)")
                 .detail(format!("{count}/{MAX_BACKUP_OFFICERS}"))
                 .description(
-                    "Dispatches 2 armed Police Officers in a real police cruiser arriving from 55–80 m away (also Alt+9 on duty).",
+                    format!("Dispatches 2 armed Police Officers in a real police cruiser arriving from 55–80 m away (also {} on duty).", self.state.borrow().call_key),
                 ),
             Row::action("Call Tactical / SWAT Unit (2 Officers)")
                 .detail(format!("{count}/{MAX_BACKUP_OFFICERS}"))
@@ -256,7 +256,7 @@ impl LfrMenu {
                 .detail(if units > 0 { format!("{units} unit(s)") } else { String::from("Ready") })
                 .description("Live 911 dispatch status."),
             Row::action("Dial 911 (My Location)")
-                .detail(if on_duty { "Alt+9: Backup" } else { "Alt+9" })
+                .detail(if on_duty { format!("{}: Backup", st.call_key) } else { st.call_key.clone() })
                 .description(
                     "Police come to your location (no wanted stars for calling). On duty this radios for a Local Patrol backup unit.",
                 ),
@@ -285,7 +285,7 @@ impl LfrMenu {
                 "On Duty, emergency vehicles, uniforms, traffic stops, arrests, callouts and backup.",
             ),
             Row::toggle("Call 911", st.call911_enabled)
-                .description("Civilian 911 calls (Alt+9 off duty): police to you or your waypoint."),
+                .description(format!("Civilian 911 calls ({} off duty): police to you or your waypoint.", st.call_key)),
         ]
     }
 
@@ -357,7 +357,7 @@ impl LfrMenu {
             MainItem::OnDuty => {}
             MainItem::Equipment => menu.push(Page::new(
                 PAGE_PATROL_EQUIP,
-                "Emergency Vehicles & Equipment",
+                "Vehicles & Equipment",
                 self.patrol_equip_rows(g),
             )),
             MainItem::Traffic => menu.push(Page::new(PAGE_TRAFFIC_STOP, "Traffic Stops", self.traffic_stop_rows())),
@@ -546,7 +546,7 @@ impl MenuHandler for LfrMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
         crate::ensure_settings_loaded(g, &self.state);
         self.last_refresh_ms = g.now_ms();
-        Ok(Page::new(PAGE_MAIN, "Leonida First Response v0.3", self.main_rows()))
+        Ok(Page::new(PAGE_MAIN, "Leonida First Response", self.main_rows()))
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {

@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.1
+
+- Built on VIper framework 9d713180: menu text that is too long now shrinks, then ends in "…".
+- New default key for Call 911: **9** (the digit-row 9, was Alt+9). Keyboard and Mouse Settings
+  uses Alt to switch shoulders, so Alt+9 also did that. A key still on Alt+9 (which this mod and
+  the Call 911 mod wrote into their settings files) moves to 9 once, in the same game; a key you
+  set yourself stays, also one carried over from the Call 911 mod. The menu shows the key you
+  actually have.
+- Shorter page titles so they fit: "Leonida First Response" (no version number) and "Vehicles &
+  Equipment".
+
 ## v0.3.0
 
 - **Call 911 is now part of LFR.** The Call 911 (Police Dispatch) mod is merged into this one, so

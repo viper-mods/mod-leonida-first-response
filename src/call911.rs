@@ -403,7 +403,7 @@ pub struct Call911State {
 // Dialing
 // -------------------------------------------------------------------------------------------------
 
-/// Alt+9 / the menu. On duty, a call to your own location radios for backup instead.
+/// The `call_911` key / the menu. On duty, a call to your own location radios for backup instead.
 pub fn dial(g: &Game<'_>, state: &Shared, target_kind: CallTarget) -> Result<()> {
     let (on_duty, duty_enabled, enabled) = {
         let st = state.borrow();

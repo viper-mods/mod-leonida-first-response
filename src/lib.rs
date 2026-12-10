@@ -5,15 +5,15 @@
 //! - **Law Enforcement**: On / Off Duty (wanted level suppression, officer loadout & armor, optional
 //!   automatic officer model swap), emergency vehicles, law enforcement models, traffic stops,
 //!   detain / escort / book suspects, randomized dispatch callouts and AI police backup.
-//! - **Call 911**: dial 911 (Alt+9) to send police to you or to your map waypoint. Calling is never
+//! - **Call 911**: dial 911 (9) to send police to you or to your map waypoint. Calling is never
 //!   a crime; officers engage real threats, leave if you slipped away, and (optionally) give you one
 //!   wanted star for a false report.
 //!
-//! Both use one police spawn system (`police.rs`). On duty, Alt+9 radios for a Local Patrol backup
+//! Both use one police spawn system (`police.rs`). On duty, 9 radios for a Local Patrol backup
 //! unit instead of placing a civilian call.
 //!
 //! Key bindings: the menu uses `m.mod_menu(...)` (the launcher assigns a free F5–F12 key);
-//! `call_911` defaults to Alt+9; the quick actions (`traffic_stop`, `detain_ped`, `toggle_duty`,
+//! `call_911` defaults to 9 (the digit-row 9; Alt+9 before 0.3.1); the quick actions (`traffic_stop`, `detain_ped`, `toggle_duty`,
 //! `request_callout`, `call_911_waypoint`) are unbound so players can bind them in the launcher.
 
 #![cfg_attr(not(test), no_std)]
@@ -26,6 +26,7 @@ mod backup;
 mod call911;
 mod callouts;
 mod duty;
+mod hotkeys;
 mod menu;
 mod police;
 mod traffic;
@@ -61,7 +62,8 @@ const OLD_911_PACKAGE: &str = "viper-call-911";
 const OLD_911_STEM: &str = "viper_call_911";
 const OWN_STEM: &str = "viper_lfr";
 
-const DEFAULT_KEY_CALL_911: &str = "Alt+9";
+/// A plain key (see `hotkeys`): Keyboard and Mouse Settings uses Alt to switch shoulders.
+const DEFAULT_KEY_CALL_911: &str = "9";
 
 // -------------------------------------------------------------------------------------------------
 // State
@@ -76,6 +78,8 @@ pub struct ShiftStats {
 }
 
 pub struct LfrState {
+    /// The Call 911 key as the player reads it (their binding, else the default).
+    pub call_key: String,
     /// Feature group switches.
     pub duty_enabled: bool,
     pub call911_enabled: bool,
@@ -102,6 +106,7 @@ pub struct LfrState {
 impl Default for LfrState {
     fn default() -> Self {
         Self {
+            call_key: String::from(DEFAULT_KEY_CALL_911),
             duty_enabled: true,
             call911_enabled: true,
             on_duty: false,
@@ -274,7 +279,8 @@ fn migrate_call_911_settings(g: &Game<'_>) {
 // -------------------------------------------------------------------------------------------------
 
 /// Adds `keys.call_911` to our key file when it has none: the binding the player gave the Call 911
-/// mod (in its `viper_call_911.toml`), or Alt+9. Never overwrites a binding already there.
+/// mod (in its `viper_call_911.toml`) unless that is the old Alt+9 default, else 9. Never
+/// overwrites a binding already there.
 fn seed_call_911_key(own: &str, old: Option<&str>) -> Option<String> {
     let (mut cfg, _) = Config::parse(own);
     if cfg.get("keys.call_911").is_some() {
@@ -284,7 +290,10 @@ fn seed_call_911_key(own: &str, old: Option<&str>) -> Option<String> {
         let (c, _) = Config::parse(t);
         c.get("keys.call_911").map(String::from)
     });
-    let value = carried.as_deref().filter(|v| !v.trim().is_empty()).unwrap_or(DEFAULT_KEY_CALL_911);
+    let value = carried
+        .as_deref()
+        .filter(|v| !v.trim().is_empty() && !hotkeys::is_old_default("call_911", v))
+        .unwrap_or(DEFAULT_KEY_CALL_911);
     cfg.set("keys.call_911", value);
     Some(cfg.to_toml())
 }
@@ -351,9 +360,16 @@ fn register(m: &mut Mod) {
     // One menu for everything (the launcher assigns a free F5–F12 key).
     m.mod_menu(menu::LfrMenu::new(state.clone()));
 
-    // Call 911: Alt+9 (as in the Call 911 mod). On duty it radios for backup.
+    // Call 911: 9 (Alt+9 in the Call 911 mod and before 0.3.1; the one-time move off it runs
+    // first, so a moved key works from this start on). On duty it radios for backup. The key the
+    // Call 911 mod had is carried over on start (`seed_call_911_key`); an Alt+9 there becomes 9.
+    let keys = hotkeys::load_and_migrate();
+    state.borrow_mut().call_key = hotkeys::key_label(
+        hotkeys::key_now(m, keys.as_ref(), "call_911").or(m.key_setting("call_911")),
+        DEFAULT_KEY_CALL_911,
+    );
     let st = state.clone();
-    m.action("call_911", Chord::new(Key::D9).alt(), move |g| {
+    hotkeys::action_now(m, keys.as_ref(), "call_911", Chord::new(Key::D9), move |g| {
         ensure_settings_loaded(g, &st);
         call911::dial(g, &st, call911::CallTarget::PlayerLocation)
     });
@@ -451,11 +467,11 @@ mod tests {
 
     #[test]
     fn call_911_key_is_seeded_or_carried_over() {
-        // Nothing anywhere: Alt+9.
+        // Nothing anywhere: 9.
         let seeded = seed_call_911_key("[keys]\nmenu = \"F7\"\n", None).unwrap();
         let (cfg, _) = Config::parse(&seeded);
         assert_eq!(cfg.get("keys.menu"), Some("F7"));
-        assert_eq!(cfg.get("keys.call_911"), Some("Alt+9"));
+        assert_eq!(cfg.get("keys.call_911"), Some("9"));
         assert!(seed_call_911_key(&seeded, None).is_none());
 
         // The player rebound it in the old mod: carried over.
@@ -464,6 +480,10 @@ mod tests {
         let (cfg, _) = Config::parse(&carried);
         assert_eq!(cfg.get("keys.call_911"), Some("Ctrl+9"));
         assert_eq!(cfg.get("keys.menu"), None);
+
+        // The Call 911 mod's own default is not carried over: the new default applies.
+        let carried = seed_call_911_key("", Some("[keys]\ncall_911 = \"alt+9\"\n")).unwrap();
+        assert_eq!(Config::parse(&carried).0.get("keys.call_911"), Some("9"));
 
         // Our own binding is never overwritten.
         assert!(seed_call_911_key("[keys]\ncall_911 = \"F11\"\n", Some(old)).is_none());
