@@ -1,0 +1,7 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "leonida-first-response"
+dll = "viper_lfr.dll"
+name = "Leonida First Response (LFR)"
+description = "LSPDFR-inspired law enforcement mod for GTA VI. Go On/Off Duty with Auto-Equip Officer Model (20 verified Police, SWAT, Park Ranger, Coast Guard, Corrections & EMS models), spawn real Police/Sheriff/SWAT/Fire/EMS emergency vehicles, run traffic stops (ID check, warning, citation, order out & detain), detain/escort/book suspects, respond to 4 active human-suspect dispatch callout types, and call real AI Police/SWAT backup that drives in Code 3 from 55-80m away."
+license = "GPL-3.0-or-later"
+abi = 2
