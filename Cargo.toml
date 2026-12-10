@@ -1,7 +1,7 @@
 [package]
 name = "viper-lfr"
-description = "Leonida First Response (LFR): LSPDFR-inspired law enforcement gameplay loop for GTA VI with duty system, patrol vehicles, traffic stops, arrests, dispatch callouts, and AI police backup."
-version = "0.2.0"
+description = "Leonida First Response (LFR): law enforcement gameplay for GTA VI (duty, patrol vehicles, traffic stops, arrests, callouts, AI backup) with civilian 911 calls."
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
@@ -14,6 +14,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 viper = { git = "https://github.com/viper-community/viper", rev = "e6ac0ebb77d3ea28f64c2e4d4a342ee9b237bac7" }
+viper-rt = { git = "https://github.com/viper-community/viper", rev = "e6ac0ebb77d3ea28f64c2e4d4a342ee9b237bac7" }
 
 [profile.dev]
 panic = "abort"

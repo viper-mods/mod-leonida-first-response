@@ -2,6 +2,6 @@
 id = "leonida-first-response"
 dll = "viper_lfr.dll"
 name = "Leonida First Response (LFR)"
-description = "LSPDFR-inspired law enforcement mod for GTA VI. Go On/Off Duty with Auto-Equip Officer Model (20 verified Police, SWAT, Park Ranger, Coast Guard, Corrections & EMS models), spawn real Police/Sheriff/SWAT/Fire/EMS emergency vehicles, run traffic stops (ID check, warning, citation, order out & detain), detain/escort/book suspects, respond to 4 active human-suspect dispatch callout types, and call real AI Police/SWAT backup that drives in Code 3 from 55-80m away."
+description = "A police career for GTA VI with 911 calls built in. Go on duty in an officer uniform, spawn police, SWAT, fire and EMS vehicles, run traffic stops, detain and book suspects, answer dispatch callouts and call AI backup. Off duty, dial 911 (Alt+9) to send police to you or to your map waypoint."
 license = "GPL-3.0-or-later"
 abi = 2

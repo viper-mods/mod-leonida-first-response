@@ -23,9 +23,10 @@ source = "git+https://github.com/viper-community/viper?rev=e6ac0ebb77d3ea28f64c2
 
 [[package]]
 name = "viper-lfr"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "viper",
+ "viper-rt",
 ]
 
 [[package]]
