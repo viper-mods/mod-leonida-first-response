@@ -40,3 +40,8 @@ Don't edit `.github/` or `CODEOWNERS`: they come from the VIper template.
 ## License
 
 GPL-3.0-or-later. See `LICENSE`.
+
+## Credits
+
+- **Sore But Whole** (`@sore_but_whole`, [Discord](https://discord.com/users/440303294829821953)) — original Leonida First Response (LFR) request, name & playtesting
+- **deidarazika** (`@davii02_`, [Discord](https://discord.com/users/734985859191013510)) — Call 911 request (merged into LFR)
