@@ -5,13 +5,15 @@ use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use core::cell::RefCell;
 
-use viper::{Flow, Game, Model, Result, ScriptHandle};
+use viper::{Flow, Game, Model, Result, ScriptHandle, Vec3};
 
+use crate::career;
 use crate::police::OFFICER_AMMO;
-use crate::util::pick_weapon_by_group;
-use crate::{arrest, backup, call911, callouts, traffic, LfrState, Shared};
+use crate::util::{pick_police_vehicle, pick_weapon_by_group, resolve_ground_z};
+use crate::{arrest, backup, call911, callouts, siren, traffic, LfrState, Shared};
 
 const DUTY_TICK_MS: u64 = 1000;
+const SIREN_TICK_MS: u64 = 100;
 pub const AUTO_DISPATCH_INTERVAL_MS: u64 = 90_000;
 const RIFLE_AMMO: u32 = 180;
 /// Officer loadout weapon names, best first.
@@ -156,23 +158,43 @@ pub fn set_duty(g: &Game<'_>, state: &Shared, on: bool) -> Result<()> {
         let _ = me.clear_wanted_level();
         grant_officer_loadout(g)?;
 
-        let (existing_task, auto_equip, model_hash) = {
+        let (existing_task, existing_siren_task, auto_equip, model_hash, station, rank) = {
             let mut st = state.borrow_mut();
             st.on_duty = true;
             st.next_dispatch_ms = g.now_ms().saturating_add(AUTO_DISPATCH_INTERVAL_MS);
+            let station = st.active_station();
+            let rank = st.career.rank();
             (
                 st.duty_task.take(),
+                st.siren_task.take(),
                 st.auto_equip_officer_model,
                 st.officer_model_hash,
+                station,
+                rank,
             )
         };
         if let Some(id) = existing_task {
             g.cancel(id);
         }
+        if let Some(id) = existing_siren_task {
+            g.cancel(id);
+        }
 
         let tick_state = state.clone();
         let task_id = g.every(DUTY_TICK_MS, move |g| duty_tick(g, &tick_state));
-        state.borrow_mut().duty_task = Some(task_id);
+        let siren_state = state.clone();
+        let siren_id = g.every(SIREN_TICK_MS, move |g| {
+            if !siren_state.borrow().on_duty {
+                return Ok(Flow::Stop);
+            }
+            siren::tick_siren(g, &siren_state);
+            Ok(Flow::Continue)
+        });
+        {
+            let mut st = state.borrow_mut();
+            st.duty_task = Some(task_id);
+            st.siren_task = Some(siren_id);
+        }
 
         if auto_equip {
             let entry = officer_entry_by_hash(model_hash);
@@ -191,23 +213,29 @@ pub fn set_duty(g: &Game<'_>, state: &Shared, on: bool) -> Result<()> {
             }
         }
 
-        viper::log!("LFR: Officer went ON DUTY");
-        let _ = g.notify("LFR: You are now ON DUTY. Stay safe out there.");
-        let _ = g.subtitle(
-            "LFR: On Duty — Wanted suppressed & patrol loadout equipped.",
-            4500,
+        let radio = career::radio_dispatch(
+            station,
+            "10-8",
+            &format!("In service at {} ({rank}). Stay safe out there.", station.name),
         );
+        viper::log!("LFR: Officer went ON DUTY ({} / {})", station.agency_tag, station.callsign);
+        let _ = g.notify(&radio);
+        let _ = g.subtitle(&radio, 4500);
         Ok(())
     } else {
-        let task = {
+        let (task, siren_task, station) = {
             let mut st = state.borrow_mut();
             st.on_duty = false;
-            st.duty_task.take()
+            (st.duty_task.take(), st.siren_task.take(), st.active_station())
         };
         if let Some(id) = task {
             g.cancel(id);
         }
+        if let Some(id) = siren_task {
+            g.cancel(id);
+        }
 
+        siren::shut_down(g, state);
         traffic::clear_traffic_stop(g, state, true);
         arrest::clear_detained(g, state, false);
         callouts::clear_callout(g, state, false);
@@ -230,23 +258,28 @@ pub fn set_duty(g: &Game<'_>, state: &Shared, on: bool) -> Result<()> {
             let _ = me.set_ignored_by_police(false);
         }
 
+        let radio = career::radio_dispatch(station, "10-7", "Out of service (Off Duty).");
         viper::log!("LFR: Officer went OFF DUTY");
-        let _ = g.notify("LFR: You are now OFF DUTY.");
+        let _ = g.notify(&radio);
         Ok(())
     }
 }
 
 pub fn cleanup_all(g: &Game<'_>, state: &Shared) -> Result<()> {
-    let (was_on_duty, task) = {
+    let (was_on_duty, task, siren_task) = {
         let mut st = state.borrow_mut();
         let was = st.on_duty;
         st.on_duty = false;
-        (was, st.duty_task.take())
+        (was, st.duty_task.take(), st.siren_task.take())
     };
     if let Some(id) = task {
         g.cancel(id);
     }
+    if let Some(id) = siren_task {
+        g.cancel(id);
+    }
 
+    siren::shut_down(g, state);
     traffic::clear_traffic_stop(g, state, true);
     arrest::clear_detained(g, state, false);
     callouts::clear_callout(g, state, false);
@@ -294,7 +327,34 @@ fn duty_tick(g: &Game<'_>, state: &Shared) -> Result<Flow> {
     // 4. Maintain active callout (trigger engagement when near, keep AI active, auto-complete Code 4).
     callouts::tick_callout(g, state);
 
-    // 5. Auto-dispatch timer when enabled and no callout is active.
+    // 5. Advance Court Docket rulings and notify officer on resolved cases.
+    let resolved_cases = {
+        let now = g.now_ms();
+        let mut st = state.borrow_mut();
+        let seed = st.next_rand(now ^ 0xC047);
+        let mut career_copy = st.career.clone();
+        let res = st.docket.tick(&mut career_copy, now, seed);
+        st.career = career_copy;
+        res
+    };
+    if !resolved_cases.is_empty() {
+        crate::save_settings(g, state);
+        for c in resolved_cases {
+            if let Some(o) = c.outcome {
+                let msg = format!(
+                    "Court Docket — Case #{} ({} — {}): {}",
+                    c.id,
+                    c.suspect,
+                    c.charge.label(),
+                    o.label()
+                );
+                viper::log!("LFR: {msg}");
+                let _ = g.notify(&msg);
+            }
+        }
+    }
+
+    // 6. Auto-dispatch timer when enabled and no callout is active.
     let should_dispatch = {
         let st = state.borrow();
         st.auto_dispatch && st.callout.is_none() && g.now_ms() >= st.next_dispatch_ms
@@ -348,6 +408,45 @@ pub fn grant_officer_loadout(g: &Game<'_>) -> Result<()> {
 
     viper::log!("LFR: Equipped officer loadout ({given} weapons + armor + heal)");
     Ok(())
+}
+
+pub fn select_station(g: &Game<'_>, state: &Shared, idx: usize) -> Result<()> {
+    let idx = idx % career::STATIONS.len();
+    state.borrow_mut().station_idx = idx;
+    crate::save_settings(g, state);
+    let st = career::station_by_index(idx);
+    let msg = career::radio_dispatch(
+        st,
+        "10-4",
+        &format!("Assigned to {} ({}).", st.name, st.district),
+    );
+    let _ = g.notify(&msg);
+    Ok(())
+}
+
+pub fn report_to_active_station(g: &Game<'_>, state: &Shared) -> Result<()> {
+    let me = g.player()?;
+    if me.vehicle()?.is_some() {
+        let st = state.borrow().active_station();
+        let _ = g.set_waypoint(st.booking_pos);
+        let _ = g.notify(&format!("LFR: GPS waypoint set to {}.", st.name));
+        return Ok(());
+    }
+    let st = state.borrow().active_station();
+    let gz = resolve_ground_z(g, st.booking_pos.x, st.booking_pos.y, st.booking_pos.z);
+    me.teleport(Vec3::new(st.booking_pos.x, st.booking_pos.y, gz + 0.5))?;
+    let _ = g.notify(&format!("LFR: Reported for duty at {}.", st.name));
+    Ok(())
+}
+
+/// Spawns a patrol cruiser matching the active station's agency and puts the officer inside.
+pub fn spawn_station_cruiser(g: &Game<'_>, state: &Shared) -> Result<()> {
+    let salt = state.borrow_mut().next_rand(g.now_ms());
+    let Some(entry) = pick_police_vehicle(g, false, salt) else {
+        let _ = g.notify("LFR: No emergency patrol cruiser found in vehicle catalog.");
+        return Ok(());
+    };
+    spawn_emergency_vehicle_async(g, entry.vm.model, entry.vm.label())
 }
 
 pub fn spawn_emergency_vehicle_async(g: &Game<'_>, model: Model, label: String) -> Result<()> {

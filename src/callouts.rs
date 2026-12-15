@@ -11,6 +11,7 @@ use viper::{
     ScriptHandle, Seat, TaskKind, Vec3,
 };
 
+use crate::career::{self, ChargeKind};
 use crate::duty::AUTO_DISPATCH_INTERVAL_MS;
 use crate::util::{approx_cos, approx_sin, is_alive, pick_civilian_car, pick_weapon_by_group, resolve_ground_z, task_active};
 use crate::{backup, Shared};
@@ -46,50 +47,76 @@ pub enum CalloutKind {
     ArmedDisturbance,
     StolenVehicle,
     AssaultInProgress,
+    HitAndRun,
     WarrantSubject,
 }
 
 impl CalloutKind {
     pub fn title(self) -> &'static str {
         match self {
-            Self::ArmedDisturbance => "Armed Disturbance / Shots Fired",
-            Self::StolenVehicle => "Stolen Vehicle / Reckless Driver",
-            Self::AssaultInProgress => "Assault in Progress",
-            Self::WarrantSubject => "Suspicious Person / Warrant Subject",
+            Self::ArmedDisturbance => "Officer Needs Assistance / Shots Fired",
+            Self::StolenVehicle => "High-Speed Vehicle Pursuit",
+            Self::AssaultInProgress => "Crime in Progress / Violent Assault",
+            Self::HitAndRun => "Collision / Felony Hit-and-Run",
+            Self::WarrantSubject => "Wanted Felony Subject Spotted",
         }
     }
 
     pub fn dispatch_code(self) -> &'static str {
         match self {
-            Self::ArmedDisturbance => "10-71 SHOTS FIRED",
-            Self::StolenVehicle => "10-99 STOLEN VEHICLE",
-            Self::AssaultInProgress => "10-10 ASSAULT IN PROGRESS",
+            Self::ArmedDisturbance => "10-99",
+            Self::StolenVehicle => "10-80",
+            Self::AssaultInProgress => "10-31",
+            Self::HitAndRun => "10-50",
+            Self::WarrantSubject => "10-29",
+        }
+    }
+
+    pub fn dispatch_banner(self) -> &'static str {
+        match self {
+            Self::ArmedDisturbance => "10-99 OFFICER NEEDS ASSISTANCE",
+            Self::StolenVehicle => "10-80 PURSUIT IN PROGRESS",
+            Self::AssaultInProgress => "10-31 CRIME IN PROGRESS",
+            Self::HitAndRun => "10-50 HIT-AND-RUN COLLISION",
             Self::WarrantSubject => "10-29 WANTED SUBJECT",
+        }
+    }
+
+    pub fn charge_kind(self) -> ChargeKind {
+        match self {
+            Self::ArmedDisturbance | Self::AssaultInProgress => ChargeKind::ArmedAssault,
+            Self::StolenVehicle => ChargeKind::StolenVehicle,
+            Self::HitAndRun => ChargeKind::HitAndRun,
+            Self::WarrantSubject => ChargeKind::FelonyWarrant,
         }
     }
 
     fn briefing(self) -> &'static str {
         match self {
             Self::ArmedDisturbance => {
-                "Armed suspects firing weapons! Approach with caution and neutralize or detain."
+                "10-99 armed suspects firing weapons! Respond Code 3 and neutralize or take 10-15."
             }
             Self::StolenVehicle => {
-                "Stolen vehicle fleeing at high speed! Intercept and stop the driver."
+                "10-80 stolen vehicle fleeing at high speed! Intercept and terminate pursuit."
             }
             Self::AssaultInProgress => {
-                "Violent suspect actively attacking a civilian! Respond Code 3 immediately."
+                "10-31 violent suspect attacking a civilian! Respond Code 3 immediately."
+            }
+            Self::HitAndRun => {
+                "10-50 collision with fleeing suspect vehicle! Pursue driver and take 10-15."
             }
             Self::WarrantSubject => {
-                "Wanted suspect on foot. Suspect may flee on approach — pursue, disarm & arrest."
+                "10-29 wanted felony subject on foot. Pursue, disarm, and book at precinct."
             }
         }
     }
 
     fn from_index(idx: u64) -> Self {
-        match idx % 4 {
+        match idx % 5 {
             0 => Self::ArmedDisturbance,
             1 => Self::StolenVehicle,
             2 => Self::AssaultInProgress,
+            3 => Self::HitAndRun,
             _ => Self::WarrantSubject,
         }
     }
@@ -137,24 +164,27 @@ fn pick_hostile_group(g: &Game<'_>) -> Option<RelationshipGroup> {
 // -------------------------------------------------------------------------------------------------
 
 pub fn start_random_callout(g: &Game<'_>, state: &Shared) -> Result<()> {
+    let r = state.borrow_mut().next_rand(g.now_ms());
+    start_callout_kind(g, state, CalloutKind::from_index(r))
+}
+
+pub fn start_callout_kind(g: &Game<'_>, state: &Shared, kind: CalloutKind) -> Result<()> {
     clear_callout(g, state, false);
 
     let me = g.player()?;
     let my_pos = me.position()?;
 
-    let (kind, angle, dist, r_sus1, r_sus2, r_veh) = {
+    let (angle, dist, r_sus1, r_sus2, r_veh, station) = {
         let mut st = state.borrow_mut();
         let r1 = st.next_rand(g.now_ms());
         let r2 = st.next_rand(r1);
         let r3 = st.next_rand(r2);
         let r4 = st.next_rand(r3);
         let r5 = st.next_rand(r4);
-        let r6 = st.next_rand(r5);
-        let kind = CalloutKind::from_index(r1);
-        let angle = ((r2 % 360) as f32) * (core::f32::consts::TAU / 360.0);
+        let angle = ((r1 % 360) as f32) * (core::f32::consts::TAU / 360.0);
         let span = CALLOUT_MAX_DIST_M - CALLOUT_MIN_DIST_M;
-        let dist = CALLOUT_MIN_DIST_M + ((r3 % 100) as f32 / 100.0) * span;
-        (kind, angle, dist, r4, r5, r6)
+        let dist = CALLOUT_MIN_DIST_M + ((r2 % 100) as f32 / 100.0) * span;
+        (angle, dist, r3, r4, r5, st.active_station())
     };
 
     let raw_x = my_pos.x + approx_cos(angle) * dist;
@@ -165,13 +195,19 @@ pub fn start_random_callout(g: &Game<'_>, state: &Shared) -> Result<()> {
     let sus_model_1 = Model::from_hash(SUSPECT_MODELS[(r_sus1 as usize) % SUSPECT_MODELS.len()]);
     let sus_model_2 = Model::from_hash(SUSPECT_MODELS[(r_sus2 as usize) % SUSPECT_MODELS.len()]);
     let victim_model = Model::from_hash(CIVILIAN_MODELS[(r_sus2 as usize) % CIVILIAN_MODELS.len()]);
-    let stolen_veh_model = if kind == CalloutKind::StolenVehicle {
+    let needs_vehicle = matches!(kind, CalloutKind::StolenVehicle | CalloutKind::HitAndRun);
+    let stolen_veh_model = if needs_vehicle {
         Some(pick_civilian_car(g, r_veh))
     } else {
         None
     };
 
-    let _ = g.notify(&format!("Dispatch: Incoming {} — preparing scene...", kind.dispatch_code()));
+    let incoming = career::radio_dispatch(
+        station,
+        kind.dispatch_code(),
+        &format!("{} — units responding...", kind.title()),
+    );
+    let _ = g.notify(&incoming);
 
     let st_spawn = state.clone();
     let veh_slot: Rc<RefCell<Option<ScriptHandle>>> = Rc::new(RefCell::new(None));
@@ -246,7 +282,7 @@ pub fn start_random_callout(g: &Game<'_>, state: &Shared) -> Result<()> {
                         }
                     }
                 }
-                CalloutKind::StolenVehicle => {
+                CalloutKind::StolenVehicle | CalloutKind::HitAndRun => {
                     if let Some(veh_h) = callout_vehicle {
                         if let Some(veh) = g.vehicle_from_handle(veh_h) {
                             let _ = veh.set_engine_on(true, true, false);
@@ -256,15 +292,20 @@ pub fn start_random_callout(g: &Game<'_>, state: &Shared) -> Result<()> {
                                     let _ = drv.set_relationship_group(grp);
                                 }
                                 let _ = drv.put_in_vehicle(&veh, Seat::Driver);
-                                // Actively flee at high speed right away!
-                                let _ = drv.cruise(&veh, 32.0, DrivingStyle::NORMAL);
+                                let speed = if kind == CalloutKind::StolenVehicle { 34.0 } else { 26.0 };
+                                let _ = drv.cruise(&veh, speed, DrivingStyle::NORMAL);
                                 if let Ok(h) = drv.handle() {
                                     suspects.push(h);
                                 }
                                 if let Ok(b) = g.add_blip_on_ped(BlipType::CAR, &drv) {
                                     let _ = g.set_blip_style(b, BlipType::RED, true);
                                     let _ = g.set_blip_style(b, BlipType::FLASH, true);
-                                    let _ = g.set_blip_name(b, "Stolen Vehicle");
+                                    let label = if kind == CalloutKind::StolenVehicle {
+                                        "10-80 Fleeing Vehicle"
+                                    } else {
+                                        "10-50 Hit-and-Run Driver"
+                                    };
+                                    let _ = g.set_blip_name(b, label);
                                     suspect_blips.push(b);
                                 }
                             }
@@ -368,8 +409,9 @@ pub fn start_random_callout(g: &Game<'_>, state: &Shared) -> Result<()> {
                 st.next_dispatch_ms = g.now_ms().saturating_add(AUTO_DISPATCH_INTERVAL_MS);
             }
 
-            let _ = g.big_message(kind.dispatch_code(), kind.title(), 4.5);
-            let _ = g.help_text(&format!("DISPATCH: {} — {}", kind.title(), kind.briefing()), 7000);
+            let _ = g.big_message(kind.dispatch_banner(), kind.title(), 4.5);
+            let radio_brief = career::radio_dispatch(station, kind.dispatch_code(), kind.briefing());
+            let _ = g.help_text(&radio_brief, 7000);
             viper::log!(
                 "LFR: Dispatched callout '{}' at ({:.1}, {:.1}, {:.1})",
                 kind.title(),
@@ -430,7 +472,7 @@ pub fn tick_callout(g: &Game<'_>, state: &Shared) {
                 CalloutKind::WarrantSubject => {
                     let _ = p.flee_from(&me.entity());
                 }
-                CalloutKind::StolenVehicle => {
+                CalloutKind::StolenVehicle | CalloutKind::HitAndRun => {
                     if let Some(vh) = veh_h {
                         if let Some(v) = g.vehicle_from_handle(vh) {
                             if p.vehicle().ok().flatten().is_some() {
@@ -471,7 +513,7 @@ pub fn tick_callout(g: &Game<'_>, state: &Shared) {
                         let _ = p.flee_from(&me.entity());
                     }
                 }
-                CalloutKind::StolenVehicle => {
+                CalloutKind::StolenVehicle | CalloutKind::HitAndRun => {
                     if p.vehicle().ok().flatten().is_none() {
                         let fleeing = task_active(g, &p, TaskKind::FLEE);
                         if !fleeing {
@@ -515,13 +557,20 @@ pub fn clear_callout(g: &Game<'_>, state: &Shared, count_resolved: bool) {
     }
 
     if count_resolved {
-        let total = {
+        let (total, station) = {
             let mut st = state.borrow_mut();
             st.stats.callouts_resolved = st.stats.callouts_resolved.saturating_add(1);
+            st.career.callouts_resolved = st.career.callouts_resolved.saturating_add(1);
+            st.career.apply_rep(20);
             st.next_dispatch_ms = g.now_ms().saturating_add(AUTO_DISPATCH_INTERVAL_MS);
-            st.stats.callouts_resolved
+            (st.stats.callouts_resolved, st.active_station())
         };
-        let msg = format!("Code 4 — Callout resolved! (Total Resolved: {total})");
+        crate::save_settings(g, state);
+        let msg = career::radio_dispatch(
+            station,
+            "10-4 / CODE 4",
+            &format!("Callout resolved! [+20 Rep | Shift Resolved: {total}]"),
+        );
         let _ = g.notify(&msg);
         let _ = g.subtitle(&msg, 5000);
     }

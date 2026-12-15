@@ -1,10 +1,12 @@
-//! Leonida First Response (LFR): an LSPDFR-inspired law enforcement mod for GTA VI, with
-//! civilian 911 calls built in.
+//! Leonida First Response (LFR): full law enforcement gameplay for GTA VI, with
+//! 3-stage emergency lights & sirens, patrol stations, 10-code radio dispatch,
+//! scored traffic stops, prisoner transport, court docket, and civilian 911 calls built in.
 //!
 //! Two feature groups, each with its own switch in the menu (LFR -> Features):
 //! - **Law Enforcement**: On / Off Duty (wanted level suppression, officer loadout & armor, optional
-//!   automatic officer model swap), emergency vehicles, law enforcement models, traffic stops,
-//!   detain / escort / book suspects, randomized dispatch callouts and AI police backup.
+//!   automatic officer model swap), 3-stage emergency lighting & siren controller, Leonida patrol
+//!   stations, emergency vehicles, law enforcement models, scored traffic stops, detain / escort /
+//!   prisoner transport / precinct booking / court docket, 10-code dispatch callouts and AI backup.
 //! - **Call 911**: dial 911 (9) to send a patrol car to you; 9 again within 3 s (or the menu)
 //!   sends it to your map waypoint. Calling never gives you wanted stars; officers engage real
 //!   threats and leave when there is nothing to find.
@@ -13,8 +15,10 @@
 //! unit instead of placing a civilian call.
 //!
 //! Key bindings: the menu uses `m.mod_menu(...)` (the launcher assigns a free F5–F12 key);
-//! `call_911` defaults to 9 (the digit-row 9; Alt+9 before 0.3.1); the quick actions (`traffic_stop`, `detain_ped`, `toggle_duty`,
-//! `request_callout`, `call_911_waypoint`) are unbound so players can bind them in the launcher.
+//! `call_911` defaults to 9 (the digit-row 9; Alt+9 before 0.3.1); quick actions (`traffic_stop`,
+//! `detain_ped`, `toggle_duty`, `request_callout`, `call_911_waypoint`, `siren_stage_up`,
+//! `siren_stage_down`, `siren_tone_cycle`, `siren_airhorn`, `siren_windup`) are unbound so players
+//! can bind them in the launcher.
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(test, allow(dead_code))]
@@ -25,10 +29,12 @@ mod arrest;
 mod backup;
 mod call911;
 mod callouts;
+mod career;
 mod duty;
 mod hotkeys;
 mod menu;
 mod police;
+mod siren;
 mod traffic;
 mod util;
 
@@ -55,6 +61,20 @@ const SETTING_FEATURE_911: &str = "features.call_911";
 const SETTING_911_UNITS: &str = "call_911.units_per_call";
 const SETTING_911_COOLDOWN: &str = "call_911.cooldown_idx";
 const SETTING_MIGRATED_911: &str = "migrated.call_911";
+const SETTING_STATION_IDX: &str = "station_idx";
+const SETTING_SIREN_HUD: &str = "siren.hud_enabled";
+const SETTING_SIREN_YIELD_BOOST: &str = "siren.yield_boost";
+const SETTING_CAREER_REP: &str = "career.reputation";
+const SETTING_CAREER_STOPS_GOOD: &str = "career.stops_good";
+const SETTING_CAREER_STOPS_BAD: &str = "career.stops_bad";
+const SETTING_CAREER_WARNINGS: &str = "career.warnings_issued";
+const SETTING_CAREER_CITATIONS: &str = "career.citations_issued";
+const SETTING_CAREER_BOOKINGS: &str = "career.bookings_completed";
+const SETTING_CAREER_CONVICTIONS: &str = "career.convictions";
+const SETTING_CAREER_DISMISSALS: &str = "career.dismissals";
+const SETTING_CAREER_CALLOUTS: &str = "career.callouts_resolved";
+const SETTING_CAREER_NEXT_CASE: &str = "career.next_case_id";
+const SETTING_DOCKET_CASES: &str = "docket.cases";
 
 /// The absorbed Call 911 mod: its package (store folder) and DLL stem.
 const OLD_911_PACKAGE: &str = "viper-call-911";
@@ -91,12 +111,22 @@ pub struct LfrState {
     pub next_dispatch_ms: u64,
     rng_state: u64,
     pub duty_task: Option<TaskId>,
+    pub siren_task: Option<TaskId>,
+    pub station_idx: usize,
+    pub siren: siren::SirenController,
+    pub career: career::CareerProfile,
+    pub docket: career::CourtDocket,
     pub traffic_stop: Option<traffic::TrafficStop>,
     pub detained: Option<arrest::DetainedSuspect>,
     pub callout: Option<callouts::ActiveCallout>,
     pub backup: backup::BackupUnits,
     pub call911: call911::Call911State,
     pub stats: ShiftStats,
+    /// Optional launcher-UI (`viper_lfr.toml` `[mod]`) overrides captured on registration.
+    pub launcher_station_idx: Option<usize>,
+    pub launcher_siren_hud: Option<bool>,
+    pub launcher_siren_yield: Option<bool>,
+    pub launcher_auto_dispatch: Option<bool>,
     /// Cached catalog views for the vehicle picker.
     pub emergency_vehicles: Vec<util::EmergencyVehicleEntry>,
     pub filtered_emergency_vehicles: Vec<util::EmergencyVehicleEntry>,
@@ -116,12 +146,21 @@ impl Default for LfrState {
             next_dispatch_ms: 0,
             rng_state: 0x4C46_5230_3230_9E37,
             duty_task: None,
+            siren_task: None,
+            station_idx: 0,
+            siren: siren::SirenController::default(),
+            career: career::CareerProfile::default(),
+            docket: career::CourtDocket::default(),
             traffic_stop: None,
             detained: None,
             callout: None,
             backup: backup::BackupUnits::default(),
             call911: call911::Call911State::default(),
             stats: ShiftStats::default(),
+            launcher_station_idx: None,
+            launcher_siren_hud: None,
+            launcher_siren_yield: None,
+            launcher_auto_dispatch: None,
             emergency_vehicles: Vec::new(),
             filtered_emergency_vehicles: Vec::new(),
         }
@@ -129,6 +168,10 @@ impl Default for LfrState {
 }
 
 impl LfrState {
+    pub fn active_station(&self) -> &'static career::PatrolStation {
+        career::station_by_index(self.station_idx)
+    }
+
     pub fn next_rand(&mut self, salt: u64) -> u64 {
         let mut x = self.rng_state ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         x ^= x << 13;
@@ -138,9 +181,12 @@ impl LfrState {
         self.rng_state
     }
 
-    /// Every officer this mod spawned (backup and 911 units): never a traffic stop or arrest target.
+    /// Every officer this mod spawned (backup, prisoner transport, and 911 units): never a traffic stop or arrest target.
     pub fn police_peds(&self) -> Vec<ScriptHandle> {
         let mut out = self.backup.peds.clone();
+        if let Some(tr) = self.detained.as_ref().and_then(|d| d.transport.as_ref()) {
+            out.push(tr.driver);
+        }
         for u in &self.call911.units {
             out.extend_from_slice(&u.officers);
         }
@@ -150,6 +196,9 @@ impl LfrState {
     /// Every police vehicle this mod spawned for its AI units.
     pub fn police_vehicles(&self) -> Vec<ScriptHandle> {
         let mut out = self.backup.vehicles.clone();
+        if let Some(tr) = self.detained.as_ref().and_then(|d| d.transport.as_ref()) {
+            out.push(tr.vehicle);
+        }
         out.extend(self.call911.units.iter().filter_map(|u| u.vehicle));
         out
     }
@@ -190,6 +239,65 @@ pub fn ensure_settings_loaded(g: &Game<'_>, state: &Shared) {
             cfg.cooldown_idx = idx as usize;
         }
     }
+    if let Some(idx) = s.get_i64(SETTING_STATION_IDX) {
+        if idx >= 0 {
+            st.station_idx = (idx as usize) % career::STATIONS.len();
+        }
+    }
+    if let Some(v) = s.get_bool(SETTING_SIREN_HUD) {
+        st.siren.hud_enabled = v;
+    }
+    if let Some(v) = s.get_bool(SETTING_SIREN_YIELD_BOOST) {
+        st.siren.yield_boost_enabled = v;
+    }
+    if let Some(v) = s.get_i64(SETTING_CAREER_REP) {
+        st.career.reputation = v.clamp(-100, 10_000) as i32;
+    }
+    if let Some(v) = s.get_i64(SETTING_CAREER_STOPS_GOOD) {
+        st.career.stops_good = v.max(0) as u32;
+    }
+    if let Some(v) = s.get_i64(SETTING_CAREER_STOPS_BAD) {
+        st.career.stops_bad = v.max(0) as u32;
+    }
+    if let Some(v) = s.get_i64(SETTING_CAREER_WARNINGS) {
+        st.career.warnings_issued = v.max(0) as u32;
+    }
+    if let Some(v) = s.get_i64(SETTING_CAREER_CITATIONS) {
+        st.career.citations_issued = v.max(0) as u32;
+    }
+    if let Some(v) = s.get_i64(SETTING_CAREER_BOOKINGS) {
+        st.career.bookings_completed = v.max(0) as u32;
+    }
+    if let Some(v) = s.get_i64(SETTING_CAREER_CONVICTIONS) {
+        st.career.convictions = v.max(0) as u32;
+    }
+    if let Some(v) = s.get_i64(SETTING_CAREER_DISMISSALS) {
+        st.career.dismissals = v.max(0) as u32;
+    }
+    if let Some(v) = s.get_i64(SETTING_CAREER_CALLOUTS) {
+        st.career.callouts_resolved = v.max(0) as u32;
+    }
+    if let Some(v) = s.get_i64(SETTING_CAREER_NEXT_CASE) {
+        st.career.next_case_id = v.max(101) as u32;
+    }
+    if let Some(raw) = s.get(SETTING_DOCKET_CASES) {
+        st.docket = career::CourtDocket::deserialize(&raw, g.now_ms());
+    }
+
+    // Apply any explicit overrides set via the VIper Launcher UI (`viper_lfr.toml` `[mod]`).
+    if let Some(idx) = st.launcher_station_idx {
+        st.station_idx = idx % career::STATIONS.len();
+    }
+    if let Some(v) = st.launcher_siren_hud {
+        st.siren.hud_enabled = v;
+    }
+    if let Some(v) = st.launcher_siren_yield {
+        st.siren.yield_boost_enabled = v;
+    }
+    if let Some(v) = st.launcher_auto_dispatch {
+        st.auto_dispatch = v;
+    }
+
     st.settings_loaded = true;
 }
 
@@ -204,6 +312,20 @@ pub fn save_settings(g: &Game<'_>, state: &Shared) {
         let cfg = st.call911.config;
         let _ = s.set(SETTING_911_UNITS, cfg.units_per_call as i64);
         let _ = s.set(SETTING_911_COOLDOWN, cfg.cooldown_idx as i64);
+        let _ = s.set(SETTING_STATION_IDX, st.station_idx as i64);
+        let _ = s.set(SETTING_SIREN_HUD, st.siren.hud_enabled);
+        let _ = s.set(SETTING_SIREN_YIELD_BOOST, st.siren.yield_boost_enabled);
+        let _ = s.set(SETTING_CAREER_REP, st.career.reputation as i64);
+        let _ = s.set(SETTING_CAREER_STOPS_GOOD, st.career.stops_good as i64);
+        let _ = s.set(SETTING_CAREER_STOPS_BAD, st.career.stops_bad as i64);
+        let _ = s.set(SETTING_CAREER_WARNINGS, st.career.warnings_issued as i64);
+        let _ = s.set(SETTING_CAREER_CITATIONS, st.career.citations_issued as i64);
+        let _ = s.set(SETTING_CAREER_BOOKINGS, st.career.bookings_completed as i64);
+        let _ = s.set(SETTING_CAREER_CONVICTIONS, st.career.convictions as i64);
+        let _ = s.set(SETTING_CAREER_DISMISSALS, st.career.dismissals as i64);
+        let _ = s.set(SETTING_CAREER_CALLOUTS, st.career.callouts_resolved as i64);
+        let _ = s.set(SETTING_CAREER_NEXT_CASE, st.career.next_case_id as i64);
+        let _ = s.set(SETTING_DOCKET_CASES, st.docket.serialize());
     }
     if let Err(e) = s.save() {
         viper::log!("LFR: failed to save settings: {e}");
@@ -339,10 +461,17 @@ fn ensure_launcher_keys_seeded() {
 
 fn register(m: &mut Mod) {
     m.author("Leonida First Response")
-        .description("LSPDFR-inspired law enforcement for GTA VI, with civilian 911 calls");
+        .description("Full law enforcement career for GTA VI: 3-stage lights & sirens, patrol stations, 10-code dispatch, scored stops, prisoner transport, court docket & civilian 911 calls");
 
     let state: Shared = Rc::new(RefCell::new(LfrState::default()));
     let quick_test = m.setting_bool("quick_test_input").unwrap_or(false);
+    {
+        let mut st = state.borrow_mut();
+        st.launcher_station_idx = m.setting_u64("station_idx").map(|v| v as usize);
+        st.launcher_siren_hud = m.setting_bool("siren_hud");
+        st.launcher_siren_yield = m.setting_bool("siren_yield_boost");
+        st.launcher_auto_dispatch = m.setting_bool("auto_dispatch");
+    }
 
     let st = state.clone();
     m.on_start(move |g| {
@@ -419,14 +548,40 @@ fn register(m: &mut Mod) {
         callouts::start_random_callout(g, &st)
     });
 
+    // 3-Stage Emergency Lighting & Siren Controller quick actions (unbound; bindable in Launcher).
+    let st = state.clone();
+    m.unbound_action("siren_stage_up", move |g| {
+        ensure_settings_loaded(g, &st);
+        siren::step_stage_up(g, &st)
+    });
+    let st = state.clone();
+    m.unbound_action("siren_stage_down", move |g| {
+        ensure_settings_loaded(g, &st);
+        siren::step_stage_down(g, &st)
+    });
+    let st = state.clone();
+    m.unbound_action("siren_tone_cycle", move |g| {
+        ensure_settings_loaded(g, &st);
+        siren::cycle_tone(g, &st)
+    });
+    let st = state.clone();
+    m.unbound_action("siren_airhorn", move |g| {
+        ensure_settings_loaded(g, &st);
+        siren::trigger_airhorn(g, &st)
+    });
+    let st = state.clone();
+    m.unbound_action("siren_windup", move |g| {
+        ensure_settings_loaded(g, &st);
+        siren::trigger_windup(g, &st)
+    });
+
     // Clean hot-reload unload: remove all blips, delete spawned entities, restore model & wanted.
     let st = state;
     m.on_unload(move |g| duty::cleanup_all(g, &st));
 }
 
 /// Off-by-default test hook (`[mod] quick_test_input = true`): every 500 ms reads and deletes
-/// `mods\\viper_lfr.quicktest` and runs its lines through the functions the key and the menu call:
-/// `call` (the call key), `callwp` (call to the waypoint), `dismiss`, `dump`, `wp <x> <y>`.
+/// `mods\\viper_lfr.quicktest` and runs its lines through the functions the keys and menu call.
 fn run_quick_test(g: &Game<'_>, state: &Shared) {
     let dir = sys::exe_dir();
     if dir.is_empty() {
@@ -454,6 +609,123 @@ fn run_quick_test(g: &Game<'_>, state: &Shared) {
                 (Ok(x), Ok(y)) => g.set_waypoint(viper::Vec3::new(x, y, 0.0)),
                 _ => Ok(()),
             },
+            (Some("station"), Some(idx), _) => match idx.parse::<usize>() {
+                Ok(i) => duty::select_station(g, state, i),
+                Err(_) => Ok(()),
+            },
+            (Some("duty_on"), _, _) => duty::set_duty(g, state, true),
+            (Some("duty_off"), _, _) => duty::set_duty(g, state, false),
+            (Some("spawn_cruiser"), _, _) => duty::spawn_station_cruiser(g, state),
+            (Some("siren_stage"), Some(s), _) => match s.parse::<u8>() {
+                Ok(v) => siren::set_stage(g, state, siren::SirenStage::from_u8(v)),
+                Err(_) => Ok(()),
+            },
+            (Some("siren_tone"), _, _) => siren::cycle_tone(g, state),
+            (Some("siren_airhorn"), _, _) => siren::trigger_airhorn(g, state),
+            (Some("siren_windup"), _, _) => siren::trigger_windup(g, state),
+            (Some("siren_status"), _, _) => {
+                let now = g.now_ms();
+                let (text, stage, tone, active_v) = {
+                    let st = state.borrow();
+                    (
+                        st.siren.slide_switch_text(now),
+                        st.siren.stage as u8,
+                        st.siren.tone.label(),
+                        st.siren.active_vehicle,
+                    )
+                };
+                let (light_on, audio_on) = match active_v {
+                    Some(vh) => (siren::query_light_mode_on(g, vh), siren::query_siren_audio_on(g, vh)),
+                    None => (false, false),
+                };
+                viper::log!(
+                    "LFR: SIREN_STATUS stage={stage} tone={tone} light_native={light_on} audio_native={audio_on} hud=\"{text}\""
+                );
+                Ok(())
+            }
+            (Some("stop_eval"), Some(inf), Some(dec)) => {
+                let infraction = match inf {
+                    "expired" => career::StopInfraction::ExpiredRegistration,
+                    "warrant" => career::StopInfraction::ActiveWarrant,
+                    _ => career::StopInfraction::Clean,
+                };
+                let decision = match dec {
+                    "cite" => career::StopDecision::Citation,
+                    "arrest" => career::StopDecision::Arrest,
+                    _ => career::StopDecision::Warning,
+                };
+                let eval = career::evaluate_stop_decision(infraction, decision);
+                {
+                    let mut st = state.borrow_mut();
+                    st.career.record_stop_evaluation(decision, eval);
+                }
+                save_settings(g, state);
+                viper::log!(
+                    "LFR: STOP_EVAL delta={} good={} rep={} rank={}",
+                    eval.rep_delta,
+                    eval.is_good,
+                    state.borrow().career.reputation,
+                    state.borrow().career.rank()
+                );
+                Ok(())
+            }
+            (Some("book_now"), _, _) => {
+                let case = arrest::quick_book_test_case(g, state, career::ChargeKind::FelonyWarrant);
+                viper::log!(
+                    "LFR: BOOKED case_id={} suspect=\"{}\" charge=\"{}\" pending={}",
+                    case.id,
+                    case.suspect,
+                    case.charge.label(),
+                    state.borrow().docket.pending_count()
+                );
+                Ok(())
+            }
+            (Some("docket_resolve"), _, _) => {
+                let resolved = {
+                    let now = g.now_ms();
+                    let mut st = state.borrow_mut();
+                    for c in &mut st.docket.cases {
+                        if c.outcome.is_none() {
+                            c.resolve_ms = now;
+                        }
+                    }
+                    let seed = st.next_rand(now ^ 0x55AA);
+                    let mut career_copy = st.career.clone();
+                    let res = st.docket.tick(&mut career_copy, now, seed);
+                    st.career = career_copy;
+                    res
+                };
+                save_settings(g, state);
+                for c in &resolved {
+                    viper::log!("LFR: DOCKET_RESOLVED {}", c.status_line());
+                }
+                viper::log!(
+                    "LFR: DOCKET_SUMMARY resolved={} pending={} convictions={} rep={}",
+                    resolved.len(),
+                    state.borrow().docket.pending_count(),
+                    state.borrow().career.convictions,
+                    state.borrow().career.reputation
+                );
+                Ok(())
+            }
+            (Some("career_dump"), _, _) => {
+                let st = state.borrow();
+                let s = st.active_station();
+                viper::log!(
+                    "LFR: CAREER_DUMP station={} callsign={} on_duty={} rank=\"{}\" rep={} good={} bad={} bookings={} convictions={} cases={}",
+                    s.agency_tag,
+                    s.callsign,
+                    st.on_duty,
+                    st.career.rank(),
+                    st.career.reputation,
+                    st.career.stops_good,
+                    st.career.stops_bad,
+                    st.career.bookings_completed,
+                    st.career.convictions,
+                    st.docket.cases.len()
+                );
+                Ok(())
+            }
             _ => {
                 viper::log!("LFR: quicktest: unknown line");
                 Ok(())

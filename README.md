@@ -1,11 +1,13 @@
 # Leonida First Response (LFR)
 
-A law enforcement career for GTA VI: go on duty, drive emergency vehicles, run traffic stops,
-detain and book suspects, answer dispatch callouts and call AI police backup. Off duty, call 911
-(9) to send police to you or to your map waypoint.
+A full law enforcement career for GTA VI: choose a Leonida patrol station, go on duty, run a
+3-stage emergency lighting & siren controller, conduct scored traffic stops, detain and transport
+suspects to precinct booking (or call a Prisoner Transport Unit), track rulings in the Court
+Docket, answer 10-code radio dispatch callouts, and call AI police backup. Off duty, call 911 (9)
+to send police to you or to your map waypoint.
 
-Everything is in one menu (the launcher assigns its key). LFR -> Features turns each part (Law
-Enforcement, Call 911) on or off.
+Everything is in one menu (the launcher assigns its key), plus a Launcher configuration page
+(`viper_lfr.ui.html`). LFR -> Features turns each part (Law Enforcement, Call 911) on or off.
 
 | Action | Default key | What it does |
 | --- | --- | --- |
@@ -13,6 +15,7 @@ Enforcement, Call 911) on or off.
 | `call_911` | 9 | off duty: police to your location; on duty: Local Patrol backup |
 | `call_911_waypoint` | none | police to your map waypoint (a distraction) |
 | `toggle_duty`, `traffic_stop`, `detain_ped`, `request_callout` | none | law enforcement quick actions |
+| `siren_stage_up`, `siren_stage_down`, `siren_tone_cycle`, `siren_airhorn`, `siren_windup` | none | 3-stage emergency lighting & siren controls |
 
 Version 0.3.0 merged the Call 911 (Police Dispatch) mod into LFR and carries its settings over.
 

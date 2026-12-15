@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.4.0
+
+- **3-Stage Emergency Lighting & Siren Controller**:
+  - Added a 3-position slide-switch controller for emergency vehicles while on duty:
+    - **Stage 0**: Off.
+    - **Stage 1**: Emergency lights only (silent approach / muted siren audio).
+    - **Stage 2**: Emergency lights + primary Wail siren with native traffic yield awareness.
+    - **Stage 3**: Full Code-3 pattern with fast-flash secondary lighting, Yelp/Priority tone, enhanced environmental emergency light reflections, and active NPC traffic pull-over clearing ahead of your cruiser.
+  - Added manual siren tone cycling (**Wail / Yelp / Priority**), **short airhorn tap**, **manual siren wind-up chirp**, **horn-over-siren** override (vehicle horn or airhorn cleanly ducks siren audio while keeping lightbar flashing), and a toggleable compact 3-position slide-switch status indicator (`LFR -> Lighting & Siren Control` and Launcher UI `viper_lfr.ui.html`).
+  - Added bindable quick actions (`siren_stage_up`, `siren_stage_down`, `siren_tone_cycle`, `siren_airhorn`, `siren_windup`).
+- **Patrol Stations, 10-Code Radio Dispatch & Scored Stop Career**:
+  - Pick your active Leonida patrol station/agency preset in **Patrol Station, Career & Docket** or the Launcher UI: **VCPD Vice Beach Precinct**, **Leonida Keys Sheriff's Office**, **Port Gellhorn Police Dept**, or **Leonida Highway Patrol**.
+  - Added authentic **10-code radio dispatch** phrasing across duty (`10-8` / `10-7`), stops (`10-11` / `10-28` / `10-29`), arrests (`10-15`), and callouts (`10-31` Crime in Progress, `10-50` Collision/Hit-and-Run, `10-80` Vehicle Pursuit, `10-29` Wanted Subject, `10-99` Officer Needs Assistance).
+  - Traffic-stop decisions (**Warning**, **Citation**, **Arrest**) are now scored against the driver's actual record and update a persisted **Officer Career & Reputation** profile (Rank from Cadet to Captain, department standing, stop accuracy, bookings & court convictions).
+- **Prisoner Transport, Precinct Booking Drop-Off & Court Docket**:
+  - Detaining a suspect now blips the nearest Leonida precinct booking drop-off: either drive/escort the suspect within 45 m of a precinct for automatic booking, or **Call a Prisoner Transport Unit** to dispatch an AI cruiser that arrives and transfers custody.
+  - Every booking files a case into the persisted **Court Docket**, which resolves over in-game time with realistic rulings (bail posted, guilty plea & probation, county jail, state prison, community service, or dismissal) and updates your career record.
+
 ## v0.3.7
 
 - **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,

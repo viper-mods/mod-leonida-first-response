@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Leonida First Response Settings</title>
+<style>
+  :root {
+    --surface: rgba(255, 255, 255, 0.04);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(255, 255, 255, 0.18);
+    --text: #f4f6fb;
+    --text-dim: #9aa4bf;
+    --cyan: #22d3ee;
+    --blue: #3b82f6;
+    --red: #f43f5e;
+    --green: #34d399;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: transparent;
+    color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    padding: 2px;
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .section-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    margin-bottom: 8px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 13px 14px;
+  }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-dim);
+  }
+  select {
+    width: 100%;
+    background: rgba(10, 12, 19, 0.85);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 8px 10px;
+    font-size: 12.5px;
+    font-family: inherit;
+    outline: none;
+  }
+  select:focus { border-color: var(--cyan); }
+  .toggle-list { display: flex; flex-direction: column; gap: 11px; }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .toggle-copy strong { display: block; font-size: 12.5px; font-weight: 600; }
+  .toggle-copy span { font-size: 11.5px; color: var(--text-dim); }
+  .switch { position: relative; display: inline-flex; align-items: center; cursor: pointer; flex-shrink: 0; }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .track {
+    width: 38px; height: 21px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid var(--border-hi);
+    position: relative;
+    transition: background 0.18s ease;
+  }
+  .thumb {
+    position: absolute; top: 2px; left: 2px;
+    width: 15px; height: 15px; border-radius: 50%;
+    background: #fff;
+    transition: transform 0.18s ease;
+  }
+  .switch input:checked + .track {
+    background: linear-gradient(135deg, var(--red), var(--blue));
+    border-color: transparent;
+  }
+  .switch input:checked + .track .thumb { transform: translateX(17px); }
+  .stages {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .stage-pill {
+    background: rgba(10, 12, 19, 0.55);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 9px;
+    font-size: 11.5px;
+  }
+  .stage-pill strong { color: var(--text); display: block; margin-bottom: 2px; }
+  .stage-pill span { color: var(--text-dim); }
+  .status {
+    font-size: 11.5px;
+    color: var(--green);
+    min-height: 16px;
+    text-align: right;
+  }
+</style>
+</head>
+<body>
+<div class="stack">
+  <div class="card">
+    <div class="section-title">Patrol Station &amp; Agency</div>
+    <div class="field">
+      <label for="stationIdx">Active Leonida Precinct Assignment</label>
+      <select id="stationIdx">
+        <option value="0">VCPD Vice Beach Precinct (1-ADAM-12 — Vice Beach)</option>
+        <option value="1">Leonida Keys Sheriff's Office (2-KING-4 — Key Lento)</option>
+        <option value="2">Port Gellhorn Police Dept (4-LINCOLN-8 — Port Gellhorn)</option>
+        <option value="3">Leonida Highway Patrol (5-HENRY-1 — Belville Highway)</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">3-Stage Lighting &amp; Siren Controller</div>
+    <div class="toggle-list">
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Slide-Switch Status HUD Indicator</strong>
+          <span>Show compact [0/1/2/3] lightbar &amp; siren stage banner when switching stages or tones.</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="sirenHud" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Stage 3 Code-3 Traffic Pull-Over Clearing</strong>
+          <span>Actively prompt civilian traffic ahead to brake and pull aside in Stage 3 Code-3.</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="sirenYield" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Auto-Dispatch 10-Code Callouts</strong>
+          <span>Automatically radio random 10-31, 10-50, 10-80, 10-29 &amp; 10-99 calls while on duty.</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="autoDispatch" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+    </div>
+    <div class="stages">
+      <div class="stage-pill"><strong>Stage 1 — Silent Lights</strong><span>Emergency lightbar on, siren muted</span></div>
+      <div class="stage-pill"><strong>Stage 2 — Primary Siren</strong><span>Lightbar + Wail tone + AI yield</span></div>
+      <div class="stage-pill"><strong>Stage 3 — Full Code-3</strong><span>Fast-flash + Yelp/Priority + pull-over boost</span></div>
+      <div class="stage-pill"><strong>Horn-Over-Siren</strong><span>Vehicle horn or airhorn tap ducks siren cleanly</span></div>
+    </div>
+  </div>
+
+  <div class="status" id="statusText"></div>
+</div>
+<script>
+(function() {
+  const stationEl = document.getElementById("stationIdx");
+  const hudEl = document.getElementById("sirenHud");
+  const yieldEl = document.getElementById("sirenYield");
+  const dispatchEl = document.getElementById("autoDispatch");
+  const statusEl = document.getElementById("statusText");
+  let currentCfg = { keys: {}, mod: {} };
+  let saving = false;
+
+  function toBool(v, fallback) {
+    if (typeof v === "boolean") return v;
+    if (typeof v === "string") {
+      const s = v.trim().toLowerCase();
+      if (s === "true" || s === "1" || s === "yes") return true;
+      if (s === "false" || s === "0" || s === "no") return false;
+    }
+    return fallback;
+  }
+
+  function applyConfig(cfg) {
+    currentCfg = cfg && typeof cfg === "object" ? cfg : { keys: {}, mod: {} };
+    const mod = currentCfg.mod || {};
+    const st = Number.parseInt(mod.station_idx ?? "0", 10);
+    stationEl.value = String(Number.isFinite(st) && st >= 0 && st <= 3 ? st : 0);
+    hudEl.checked = toBool(mod.siren_hud, true);
+    yieldEl.checked = toBool(mod.siren_yield_boost, true);
+    dispatchEl.checked = toBool(mod.auto_dispatch, true);
+  }
+
+  async function persist() {
+    if (saving || !window.viperMod) return;
+    saving = true;
+    try {
+      const next = Object.assign({}, currentCfg);
+      next.mod = Object.assign({}, currentCfg.mod || {}, {
+        station_idx: Number.parseInt(stationEl.value, 10) || 0,
+        siren_hud: hudEl.checked,
+        siren_yield_boost: yieldEl.checked,
+        auto_dispatch: dispatchEl.checked
+      });
+      await window.viperMod.saveParsed(next);
+      currentCfg = next;
+      statusEl.textContent = "Saved to mods/viper_lfr.toml";
+      setTimeout(() => { statusEl.textContent = ""; }, 2000);
+    } catch (e) {
+      statusEl.textContent = "Failed to save settings";
+    } finally {
+      saving = false;
+    }
+  }
+
+  stationEl.addEventListener("change", persist);
+  hudEl.addEventListener("change", persist);
+  yieldEl.addEventListener("change", persist);
+  dispatchEl.addEventListener("change", persist);
+
+  async function init() {
+    if (!window.viperMod) return;
+    try {
+      applyConfig(await window.viperMod.getParsed());
+      window.viperMod.onConfig(applyConfig);
+    } catch (_) {}
+  }
+  init();
+})();
+</script>
+</body>
+</html>
