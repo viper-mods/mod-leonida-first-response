@@ -3,6 +3,6 @@ id = "leonida-first-response"
 dll = "viper_lfr.dll"
 ui = "viper_lfr.ui.html"
 name = "Leonida First Response (LFR)"
-description = "A full police career for GTA VI with 911 calls built in. Go on duty with 4 Leonida patrol stations, a 3-stage emergency lighting & siren controller (silent lights, Wail/Yelp/Priority tones, horn-over-siren, Code-3 traffic clearing), 10-code radio dispatch, scored traffic stops with persisted officer rank & reputation, prisoner transport units, precinct booking drop-offs, and a live Court Docket. Off duty, dial 911 (9) for patrol dispatch."
+description = "A full police career for GTA VI with 911 calls built in. Go on duty with 4 Leonida patrol stations, a 3-stage emergency lighting & siren controller (silent lights, Wail/Yelp/Priority tones, horn-over-siren, Code-3 traffic clearing), 10-code radio dispatch, scored traffic stops with persisted officer rank & reputation, prisoner transport units, precinct booking drop-offs, a live Court Docket, and an optional Bodycam mode (camera-feed fisheye/vignette/grain look, REC / BODY CAM / date-time / unit ID overlay, optional chest-mounted camera). Off duty, dial 911 (9) for patrol dispatch."
 license = "GPL-3.0-or-later"
 abi = 2

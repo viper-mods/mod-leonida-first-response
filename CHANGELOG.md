@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.5.0
+
+- **New: Bodycam mode** (idea by Anna). Optional and off by default: LFR menu -> **Bodycam**, or
+  bind the new `toggle_bodycam` action in the launcher.
+  - **Camera-feed look**: a slight fisheye (lens distortion), lens fringes, vignette, grain and a
+    slightly washed-out picture, through a screen filter of LFR's own, plus a darkened frame edge.
+    Switch it off with **Camera-Feed Look** to keep only the overlay.
+  - **Body camera overlay**, top right: a blinking red **REC** dot, a generic **BODY CAM** label,
+    the in-game date and clock (`2026-12-18 T14:32:05`) and your unit and officer ID (your patrol
+    station's callsign plus a badge number; **Officer / Unit ID** picks a new number).
+  - **Camera**: *Your camera* keeps the game camera (first or third person). *Chest mount* puts the
+    camera on your chest, looking where you face, with a light hand-held sway, on foot and in
+    vehicles (switch back to aim).
+  - **Only While On Duty** records only while you are 10-8. The bodycam steps aside during
+    cutscenes and gives the camera and screen back as soon as you switch it off.
+- The bodycam is part of the Law Enforcement feature (LFR -> Features).
+
 ## v0.4.0
 
 - **3-Stage Emergency Lighting & Siren Controller**:

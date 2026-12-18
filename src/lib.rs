@@ -7,6 +7,9 @@
 //!   automatic officer model swap), 3-stage emergency lighting & siren controller, Leonida patrol
 //!   stations, emergency vehicles, law enforcement models, scored traffic stops, detain / escort /
 //!   prisoner transport / precinct booking / court docket, 10-code dispatch callouts and AI backup.
+//! - **Bodycam** (part of Law Enforcement, off by default; idea: Anna): a police body-camera look
+//!   with a camera-feed filter, a REC / BODY CAM / date-time / unit-ID overlay and an optional
+//!   chest-mounted camera (`bodycam.rs`).
 //! - **Call 911**: dial 911 (9) to send a patrol car to you; 9 again within 3 s (or the menu)
 //!   sends it to your map waypoint. Calling never gives you wanted stars; officers engage real
 //!   threats and leave when there is nothing to find.
@@ -15,7 +18,7 @@
 //! unit instead of placing a civilian call.
 //!
 //! Key bindings: the menu uses `m.mod_menu(...)` (the launcher assigns a free F5–F12 key);
-//! `call_911` defaults to 9 (the digit-row 9; Alt+9 before 0.3.1); quick actions (`traffic_stop`,
+//! `call_911` defaults to 9 (the digit-row 9; Alt+9 before 0.3.1); quick actions (`toggle_bodycam`, `traffic_stop`,
 //! `detain_ped`, `toggle_duty`, `request_callout`, `call_911_waypoint`, `siren_stage_up`,
 //! `siren_stage_down`, `siren_tone_cycle`, `siren_airhorn`, `siren_windup`) are unbound so players
 //! can bind them in the launcher.
@@ -27,10 +30,12 @@ extern crate alloc;
 
 mod arrest;
 mod backup;
+mod bodycam;
 mod call911;
 mod callouts;
 mod career;
 mod duty;
+mod font;
 mod hotkeys;
 mod menu;
 mod police;
@@ -75,6 +80,11 @@ const SETTING_CAREER_DISMISSALS: &str = "career.dismissals";
 const SETTING_CAREER_CALLOUTS: &str = "career.callouts_resolved";
 const SETTING_CAREER_NEXT_CASE: &str = "career.next_case_id";
 const SETTING_DOCKET_CASES: &str = "docket.cases";
+const SETTING_BODYCAM_ON: &str = "bodycam.enabled";
+const SETTING_BODYCAM_FILTER: &str = "bodycam.filter";
+const SETTING_BODYCAM_DUTY_ONLY: &str = "bodycam.duty_only";
+const SETTING_BODYCAM_MOUNT: &str = "bodycam.mount";
+const SETTING_BODYCAM_BADGE: &str = "bodycam.badge";
 
 /// The absorbed Call 911 mod: its package (store folder) and DLL stem.
 const OLD_911_PACKAGE: &str = "viper-call-911";
@@ -115,6 +125,7 @@ pub struct LfrState {
     pub station_idx: usize,
     pub siren: siren::SirenController,
     pub career: career::CareerProfile,
+    pub bodycam: bodycam::Bodycam,
     pub docket: career::CourtDocket,
     pub traffic_stop: Option<traffic::TrafficStop>,
     pub detained: Option<arrest::DetainedSuspect>,
@@ -150,6 +161,7 @@ impl Default for LfrState {
             station_idx: 0,
             siren: siren::SirenController::default(),
             career: career::CareerProfile::default(),
+            bodycam: bodycam::Bodycam::default(),
             docket: career::CourtDocket::default(),
             traffic_stop: None,
             detained: None,
@@ -280,6 +292,23 @@ pub fn ensure_settings_loaded(g: &Game<'_>, state: &Shared) {
     if let Some(v) = s.get_i64(SETTING_CAREER_NEXT_CASE) {
         st.career.next_case_id = v.max(101) as u32;
     }
+    if let Some(v) = s.get_bool(SETTING_BODYCAM_ON) {
+        st.bodycam.enabled = v;
+    }
+    if let Some(v) = s.get_bool(SETTING_BODYCAM_FILTER) {
+        st.bodycam.filter = v;
+    }
+    if let Some(v) = s.get_bool(SETTING_BODYCAM_DUTY_ONLY) {
+        st.bodycam.duty_only = v;
+    }
+    if let Some(v) = s.get_i64(SETTING_BODYCAM_MOUNT) {
+        st.bodycam.mount = bodycam::Mount::from_i64(v);
+    }
+    if let Some(v) = s.get_i64(SETTING_BODYCAM_BADGE) {
+        if (1000..=9999).contains(&v) {
+            st.bodycam.badge = v as u32;
+        }
+    }
     if let Some(raw) = s.get(SETTING_DOCKET_CASES) {
         st.docket = career::CourtDocket::deserialize(&raw, g.now_ms());
     }
@@ -326,6 +355,13 @@ pub fn save_settings(g: &Game<'_>, state: &Shared) {
         let _ = s.set(SETTING_CAREER_CALLOUTS, st.career.callouts_resolved as i64);
         let _ = s.set(SETTING_CAREER_NEXT_CASE, st.career.next_case_id as i64);
         let _ = s.set(SETTING_DOCKET_CASES, st.docket.serialize());
+        let _ = s.set(SETTING_BODYCAM_ON, st.bodycam.enabled);
+        let _ = s.set(SETTING_BODYCAM_FILTER, st.bodycam.filter);
+        let _ = s.set(SETTING_BODYCAM_DUTY_ONLY, st.bodycam.duty_only);
+        let _ = s.set(SETTING_BODYCAM_MOUNT, st.bodycam.mount.as_i64());
+        if st.bodycam.badge != 0 {
+            let _ = s.set(SETTING_BODYCAM_BADGE, st.bodycam.badge as i64);
+        }
     }
     if let Err(e) = s.save() {
         viper::log!("LFR: failed to save settings: {e}");
@@ -477,6 +513,7 @@ fn register(m: &mut Mod) {
     m.on_start(move |g| {
         ensure_launcher_keys_seeded();
         ensure_settings_loaded(g, &st);
+        bodycam::sync(g, &st);
         if quick_test {
             let qt = st.clone();
             g.every(500, move |g| {
@@ -548,6 +585,19 @@ fn register(m: &mut Mod) {
         callouts::start_random_callout(g, &st)
     });
 
+    // Bodycam on / off (unbound; bindable in the launcher).
+    let st = state.clone();
+    m.unbound_action("toggle_bodycam", move |g| {
+        ensure_settings_loaded(g, &st);
+        if !st.borrow().duty_enabled {
+            feature_off(g, "Law Enforcement");
+            return Ok(());
+        }
+        let on = !st.borrow().bodycam.enabled;
+        bodycam::set_enabled(g, &st, on);
+        Ok(())
+    });
+
     // 3-Stage Emergency Lighting & Siren Controller quick actions (unbound; bindable in Launcher).
     let st = state.clone();
     m.unbound_action("siren_stage_up", move |g| {
@@ -577,7 +627,10 @@ fn register(m: &mut Mod) {
 
     // Clean hot-reload unload: remove all blips, delete spawned entities, restore model & wanted.
     let st = state;
-    m.on_unload(move |g| duty::cleanup_all(g, &st));
+    m.on_unload(move |g| {
+        bodycam::unload(g, &st);
+        duty::cleanup_all(g, &st)
+    });
 }
 
 /// Off-by-default test hook (`[mod] quick_test_input = true`): every 500 ms reads and deletes
@@ -708,6 +761,28 @@ fn run_quick_test(g: &Game<'_>, state: &Shared) {
                 );
                 Ok(())
             }
+            (Some("bodycam"), Some(v), _) => {
+                match v {
+                    "on" => bodycam::set_enabled(g, state, true),
+                    "off" => bodycam::set_enabled(g, state, false),
+                    "chest" | "gameplay" => {
+                        state.borrow_mut().bodycam.mount =
+                            if v == "chest" { bodycam::Mount::Chest } else { bodycam::Mount::Gameplay };
+                        save_settings(g, state);
+                    }
+                    "filter_on" | "filter_off" => {
+                        state.borrow_mut().bodycam.filter = v == "filter_on";
+                        save_settings(g, state);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            (Some("bodycam_status"), _, _) => {
+                let line = state.borrow().bodycam.status(g);
+                viper::log!("LFR: BODYCAM_STATUS {line}");
+                Ok(())
+            }
             (Some("career_dump"), _, _) => {
                 let st = state.borrow();
                 let s = st.active_station();
@@ -751,6 +826,7 @@ pub fn set_feature(g: &Game<'_>, state: &Shared, duty_group: bool, on: bool) -> 
             backup::dismiss_all_backup(g, state, false);
         }
         state.borrow_mut().duty_enabled = on;
+        // The bodycam's timer notices the switch and stands down on its own.
     } else {
         if !on {
             call911::cleanup_dispatch(g, state, false);

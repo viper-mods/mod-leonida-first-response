@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<!-- LFR bodycam: the camera-feed look (slight fisheye, fringes, vignette, grain, a little washed out). -->
+<timecycle_modifier_data version="1.000000">
+  <modifier
+    name="lfr_bodycam"
+    description=""
+    groupApplyTag="final"
+    localApplyIndex="0"
+    userFlags="0"
+  >
+    <lens_dist_coeff>-0.140000 0.000000</lens_dist_coeff>
+    <lens_dist_cube_coeff>-0.180000 0.000000</lens_dist_cube_coeff>
+    <chrom_aberration_coeff>-0.024000 0.000000</chrom_aberration_coeff>
+    <chrom_aberration_coeff2>-0.012000 0.000000</chrom_aberration_coeff2>
+    <postfx_vignette_intensity>0.700000 0.000000</postfx_vignette_intensity>
+    <postfx_vignette_inner_radius>0.350000 0.000000</postfx_vignette_inner_radius>
+    <postfx_vignette_outer_radius>1.300000 0.000000</postfx_vignette_outer_radius>
+    <postfx_noise>0.200000 0.000000</postfx_noise>
+    <postfx_noise_size>0.500000 0.000000</postfx_noise_size>
+    <postfx_desaturation>0.250000 0.000000</postfx_desaturation>
+    <postfx_contrast_amount>1.120000 0.000000</postfx_contrast_amount>
+  </modifier>
+</timecycle_modifier_data>

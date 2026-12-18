@@ -33,6 +33,7 @@ const PAGE_SIREN: u32 = 10;
 const PAGE_CAREER: u32 = 11;
 const PAGE_DOCKET: u32 = 12;
 const PAGE_STATIONS: u32 = 13;
+const PAGE_BODYCAM: u32 = 14;
 
 const MENU_REFRESH_MS: u64 = 400;
 
@@ -42,6 +43,7 @@ enum MainItem {
     Shift,
     OnDuty,
     Siren,
+    Bodycam,
     Career,
     Equipment,
     Traffic,
@@ -70,6 +72,7 @@ impl LfrMenu {
                 MainItem::Shift,
                 MainItem::OnDuty,
                 MainItem::Siren,
+                MainItem::Bodycam,
                 MainItem::Career,
                 MainItem::Equipment,
                 MainItem::Traffic,
@@ -118,6 +121,17 @@ impl LfrMenu {
                     })
                     .description(
                         "3-stage emergency lightbar & siren slide-switch, Wail/Yelp/Priority tones, airhorn & horn-over-siren.",
+                    ),
+                MainItem::Bodycam => Row::submenu("Bodycam")
+                    .detail(if !st.bodycam.enabled {
+                        "Off"
+                    } else if st.bodycam.duty_only && !st.on_duty {
+                        "Standby"
+                    } else {
+                        "REC"
+                    })
+                    .description(
+                        "Police body camera mode: camera-feed look, REC / BODY CAM / date-time / unit ID overlay, optional chest mount.",
                     ),
                 MainItem::Career => Row::submenu("Patrol Station, Career & Docket")
                     .detail(format!("{} | {} case(s)", station.agency_tag, st.docket.cases.len()))
@@ -212,6 +226,33 @@ impl LfrMenu {
                 .description(
                     "Actively nudges civilian traffic ahead to brake and pull aside while running Stage 3 Code-3.",
                 ),
+        ]
+    }
+
+    fn bodycam_rows(&self) -> Vec<Row> {
+        let st = self.state.borrow();
+        let bc = &st.bodycam;
+        let station = st.active_station();
+        vec![
+            Row::toggle("Bodycam Mode", bc.enabled).description(
+                "Records like a police body camera: blinking REC dot, BODY CAM label, game date & time, and your unit ID.",
+            ),
+            Row::action("Camera")
+                .detail(bc.mount.label())
+                .description(
+                    "Your camera keeps the game camera. Chest mount rides on your chest and looks where you face (switch back to aim).",
+                ),
+            Row::toggle("Camera-Feed Look", bc.filter)
+                .description("Slight fisheye, lens fringes, vignette and grain over the picture."),
+            Row::toggle("Only While On Duty", bc.duty_only)
+                .description("Record only while you are On Duty (10-8); otherwise whenever Bodycam Mode is on."),
+            Row::action("Officer / Unit ID")
+                .detail(if bc.badge == 0 {
+                    format!("{} {}", station.agency_tag, station.callsign)
+                } else {
+                    format!("{} {} ID {:04}", station.agency_tag, station.callsign, bc.badge)
+                })
+                .description("Your station's callsign and your badge number. Select for a new badge number."),
         ]
     }
 
@@ -536,6 +577,7 @@ impl LfrMenu {
         let rows = match id {
             PAGE_MAIN => self.main_rows(),
             PAGE_SIREN => self.siren_rows(g),
+            PAGE_BODYCAM => self.bodycam_rows(),
             PAGE_CAREER => self.career_rows(),
             PAGE_STATIONS => self.station_rows(),
             PAGE_DOCKET => self.docket_rows(),
@@ -577,6 +619,7 @@ impl LfrMenu {
                 "Lighting & Siren Control",
                 self.siren_rows(g),
             )),
+            MainItem::Bodycam => menu.push(Page::new(PAGE_BODYCAM, "Bodycam", self.bodycam_rows())),
             MainItem::Career => menu.push(Page::new(
                 PAGE_CAREER,
                 "Station, Career & Docket",
@@ -644,6 +687,15 @@ impl LfrMenu {
                     "LFR: Stage 3 Code-3 Traffic Pull-Over Boost DISABLED."
                 });
             }
+            (PAGE_BODYCAM, 0) => crate::bodycam::set_enabled(g, st, on),
+            (PAGE_BODYCAM, 2) => {
+                st.borrow_mut().bodycam.filter = on;
+                crate::save_settings(g, st);
+            }
+            (PAGE_BODYCAM, 3) => {
+                st.borrow_mut().bodycam.duty_only = on;
+                crate::save_settings(g, st);
+            }
             (PAGE_PATROL_EQUIP, 2) => {
                 st.borrow_mut().auto_equip_officer_model = on;
                 crate::save_settings(g, st);
@@ -693,6 +745,23 @@ impl LfrMenu {
             (PAGE_SIREN, 5) => siren::cycle_tone(g, st)?,
             (PAGE_SIREN, 6) => siren::trigger_airhorn(g, st)?,
             (PAGE_SIREN, 7) => siren::trigger_windup(g, st)?,
+
+            // Bodycam
+            (PAGE_BODYCAM, 1) => {
+                {
+                    let mut s = st.borrow_mut();
+                    s.bodycam.mount = s.bodycam.mount.next();
+                }
+                crate::save_settings(g, st);
+            }
+            (PAGE_BODYCAM, 4) => {
+                {
+                    let mut s = st.borrow_mut();
+                    let seed = s.next_rand(g.now_ms() ^ 0xBADE);
+                    s.bodycam.badge = crate::bodycam::Bodycam::badge_from(seed);
+                }
+                crate::save_settings(g, st);
+            }
 
             // Patrol Station, Career & Court Docket
             (PAGE_CAREER, 0) => {
