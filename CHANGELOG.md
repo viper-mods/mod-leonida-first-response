@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.5.1
+
+Bodycam fixes (thanks, Anna):
+
+- **Full screen.** The camera-feed frame (darkened edges) now covers the whole screen. In v0.5.0
+  the whole overlay sat in a small box in the top-left corner: it was laid out for a 1920 x 1080
+  screen while the game's UI draws at its own resolution (often 3840 x 2160). The layout now
+  follows the game's real UI size, so it fits at any resolution and aspect ratio.
+- **Data block top left, inside a safe margin.** The REC dot, BODY CAM, date and time and your
+  unit and ID now sit in the top-left corner, 4% in from the edges (past the game's widest Safe
+  Zone setting), so the game's own HUD doesn't cover it.
+- **Hidden while paused.** The overlay and the camera-feed filter now go away while the game is
+  paused (pause menu, map, loading) and come back as soon as you are back in play. The chest
+  camera stays in place meanwhile.
+
 ## v0.5.0
 
 - **New: Bodycam mode** (idea by Anna). Optional and off by default: LFR menu -> **Bodycam**, or

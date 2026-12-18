@@ -3,15 +3,24 @@
 //! * **Camera-feed filter**: a timecycle modifier of our own (`lfr_bodycam.xml`: barrel lens
 //!   distortion for a slight fisheye, chromatic aberration, vignette, grain, a little
 //!   desaturation) plus a dark vignette image drawn over the frame edges.
-//! * **HUD overlay** in the style of a police body camera, top right: a blinking red REC dot,
-//!   the generic `BODY CAM` label, the game's date and clock (`2026-12-18 T14:32:05`) and the
-//!   officer's unit and ID (station callsign + badge number). Drawn with VIper's image layer
-//!   ([`Game::show_image`]) from small glyph textures made once ([`crate::font`]).
+//! * **HUD overlay** in the style of a police body camera, top left inside a safe margin (clear of
+//!   the game's own HUD): a blinking red REC dot, the generic `BODY CAM` label, the game's date
+//!   and clock (`2026-12-18 T14:32:05`) and the officer's unit and ID (station callsign + badge
+//!   number). Drawn with VIper's image layer ([`Game::show_image`]) from small glyph textures made
+//!   once ([`crate::font`]).
 //! * **Chest mount** (optional): a script camera riding on the player's chest, looking where the
 //!   player faces, with a light hand-held sway. "Your camera" leaves the game camera alone.
 //!
+//! The image layer draws 1:1 in the game's UI view, whose size is the game's UI resolution (often
+//! 3840 x 2160), not the movie's 1920 x 1080 stage. So the layout is computed for the real view
+//! size ([`Screen`]): in v0.5.0 the 1920 x 1080 numbers put the whole overlay, frame included, in
+//! the top-left quarter of the screen.
+//!
 //! The mode runs on its own timer while it is switched on; switching it off (or unloading the
-//! mod) takes every part of it off screen and gives the camera back.
+//! mod) takes every part of it off screen and gives the camera back. While the game is paused
+//! (pause menu, map, loading) the overlay and the filter are taken off screen and come back when
+//! play resumes. Paused = the game timer (`GET_GAME_TIMER`) standing still: VIper has no frontend
+//! signal, and its own speech renderer uses the same test.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -40,12 +49,15 @@ const PER_TICK: usize = 6;
 /// Times a refused texture is asked for again.
 const TRIES: u8 = 40;
 
-/// The UI space images are placed in.
-const UI_W: f32 = 1920.0;
-const UI_H: f32 = 1080.0;
-/// Glyph scale and the margin from the top-right corner.
+/// Glyph scale at a 1080-pixel-high UI (scaled with the UI's height).
 const SCALE: f32 = 2.6;
-const MARGIN: f32 = 44.0;
+/// The data block's margin from the top-left corner, as a fraction of the screen's width and
+/// height. The game's Safe Zone slider insets its HUD by up to 3.5% per side (0.93); 4% keeps the
+/// block inside that at every setting.
+const MARGIN_X: f32 = 0.04;
+const MARGIN_Y: f32 = 0.04;
+/// The game timer standing still this long means the game is paused.
+const PAUSED_AFTER_MS: u64 = 300;
 
 /// Chest mount: camera offset from the ped's root (x right, y forward, z up) and the point it
 /// keeps looking at, both in the ped's own axes.
@@ -209,52 +221,14 @@ impl Overlay {
     }
 
     /// Lays out and shows the frame; returns how many images are on screen.
-    fn draw(&mut self, g: &Game<'_>, hud: &Hud) -> u32 {
+    fn draw(&mut self, g: &Game<'_>, screen: Screen, hud: &Hud) -> u32 {
         self.plan();
         if !self.pending.is_empty() {
             self.create_some(g);
         }
         self.poll(g);
 
-        let mut images: Vec<(Key, ImageRect)> = Vec::new();
-        if hud.vignette {
-            images.push((Key::Vignette, ImageRect { x: 0.0, y: 0.0, width: UI_W, height: UI_H }));
-        }
-
-        let s = SCALE;
-        let cw = font::CELL_W as f32 * s;
-        let ch = font::CELL_H as f32 * s;
-        let adv = (font::CELL_W as f32 - 1.0) * s;
-        let line_h = ch + 3.0 * s;
-        let right = UI_W - MARGIN;
-        let mut y = MARGIN;
-        for line in &hud.lines {
-            let chars: usize = line.iter().map(|(_, t)| t.chars().count()).sum();
-            let dot_w = if line.iter().any(|(seg, _)| *seg == Seg::Dot) { ch } else { 0.0 };
-            let mut x = right - chars as f32 * adv - dot_w;
-            for (seg, text) in line {
-                match seg {
-                    Seg::Dot => {
-                        if hud.dot_on {
-                            let d = ch * 0.62;
-                            images.push((Key::Dot, ImageRect { x, y: y + (ch - d) / 2.0, width: d, height: d }));
-                        }
-                        x += dot_w;
-                    }
-                    Seg::Red | Seg::White => {
-                        for c in text.chars() {
-                            if c != ' ' {
-                                let up = c.to_ascii_uppercase();
-                                let red = *seg == Seg::Red && RED_CHARS.contains(up);
-                                images.push((Key::Glyph(red, up), ImageRect { x, y, width: cw, height: ch }));
-                            }
-                            x += adv;
-                        }
-                    }
-                }
-            }
-            y += line_h;
-        }
+        let images = layout(screen, hud);
 
         let mut id = ID_BASE;
         for (k, r) in images {
@@ -341,6 +315,112 @@ fn libm_sqrt(v: f32) -> f32 {
     x
 }
 
+/// The space the image layer draws in: the game's UI view, in its own pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Screen {
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Screen {
+    /// What the image layer's docs promise, used until the game reports its UI size.
+    pub const STAGE: Screen = Screen { w: 1920.0, h: 1080.0 };
+
+    /// From the game's UI size, if plausible.
+    pub fn from_ui(ui: Option<(f32, f32)>) -> Self {
+        let ok = |v: f32, min: f32| v.is_finite() && (min..=16384.0).contains(&v);
+        match ui {
+            Some((w, h)) if ok(w, 320.0) && ok(h, 240.0) => Screen { w, h },
+            _ => Self::STAGE,
+        }
+    }
+
+    /// The game's UI size now.
+    fn now() -> Self {
+        // SAFETY: called from the bodycam's timer, on VIper's home thread inside its hook, which is
+        // what `ui_size` asks for (it only reads the game's UI scene list).
+        Self::from_ui(unsafe { viper_rt::ui::ui_size() })
+    }
+
+    /// Size factor against a 1080-pixel-high UI.
+    fn unit(self) -> f32 {
+        (self.h / 1080.0).clamp(0.25, 8.0)
+    }
+
+    /// The whole screen.
+    pub fn full(self) -> ImageRect {
+        ImageRect { x: 0.0, y: 0.0, width: self.w, height: self.h }
+    }
+
+    /// The data block's top-left corner.
+    pub fn text_origin(self) -> (f32, f32) {
+        (self.w * MARGIN_X, self.h * MARGIN_Y)
+    }
+}
+
+/// Where every image goes (pure, for tests): the vignette frame over the whole screen, then the
+/// data block, left-aligned from the top-left safe margin.
+fn layout(screen: Screen, hud: &Hud) -> Vec<(Key, ImageRect)> {
+    let mut images: Vec<(Key, ImageRect)> = Vec::new();
+    if hud.vignette {
+        images.push((Key::Vignette, screen.full()));
+    }
+    let s = SCALE * screen.unit();
+    let cw = font::CELL_W as f32 * s;
+    let ch = font::CELL_H as f32 * s;
+    let adv = (font::CELL_W as f32 - 1.0) * s;
+    let line_h = ch + 3.0 * s;
+    let (left, top) = screen.text_origin();
+    let mut y = top;
+    for line in &hud.lines {
+        let mut x = left;
+        for (seg, text) in line {
+            match seg {
+                Seg::Dot => {
+                    if hud.dot_on {
+                        let d = ch * 0.62;
+                        let at = ImageRect { x: x + (ch - d) / 2.0, y: y + (ch - d) / 2.0, width: d, height: d };
+                        images.push((Key::Dot, at));
+                    }
+                    x += ch;
+                }
+                Seg::Red | Seg::White => {
+                    for c in text.chars() {
+                        if c != ' ' {
+                            let up = c.to_ascii_uppercase();
+                            let red = *seg == Seg::Red && RED_CHARS.contains(up);
+                            images.push((Key::Glyph(red, up), ImageRect { x, y, width: cw, height: ch }));
+                        }
+                        x += adv;
+                    }
+                }
+            }
+        }
+        y += line_h;
+    }
+    images
+}
+
+/// Tells a paused game from a running one by the game timer, which stands still while the game
+/// is paused (pause menu, map, loading) and advances every frame otherwise.
+#[derive(Default)]
+struct PauseWatch {
+    last: Option<u32>,
+    since: u64,
+}
+
+impl PauseWatch {
+    /// The game timer read at `now` (real ms); whether the game is paused.
+    fn update(&mut self, game_ms: u32, now: u64) -> bool {
+        if self.last != Some(game_ms) {
+            self.last = Some(game_ms);
+            self.since = now;
+            return false;
+        }
+        now.saturating_sub(self.since) >= PAUSED_AFTER_MS
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Seg {
     Dot,
@@ -386,6 +466,9 @@ pub struct Bodycam {
     cam: Option<(Camera, ScriptHandle)>,
     active: bool,
     images: u32,
+    pause: PauseWatch,
+    paused: bool,
+    screen: Screen,
 }
 
 impl Default for Bodycam {
@@ -403,6 +486,9 @@ impl Default for Bodycam {
             cam: None,
             active: false,
             images: 0,
+            pause: PauseWatch::default(),
+            paused: false,
+            screen: Screen::STAGE,
         }
     }
 }
@@ -496,6 +582,16 @@ impl Bodycam {
         self.clear_filter(g);
         self.release_cam(g);
         self.active = false;
+        self.paused = false;
+        self.images = 0;
+    }
+
+    /// The game paused: overlay and filter off screen, the chest camera kept for the return.
+    fn hide_for_pause(&mut self, g: &Game<'_>) {
+        if let Some(o) = self.overlay.as_mut() {
+            o.hide(g);
+        }
+        self.clear_filter(g);
         self.images = 0;
     }
 
@@ -516,9 +612,10 @@ impl Bodycam {
         let tc_ours = g.timecycle_modifier_index_of(TC_NAME);
         let tc_now = g.timecycle_modifier_index();
         let mut s = format!(
-            "enabled={} active={} mount={} filter={} tc_defined={} tc_applied={} images={} textures_ready={}",
+            "enabled={} active={} paused={} mount={} filter={} tc_defined={} tc_applied={} images={} textures_ready={}",
             self.enabled,
             self.active,
+            self.paused,
             self.mount.label(),
             self.filter,
             tc_ours.is_some(),
@@ -526,6 +623,9 @@ impl Bodycam {
             self.images,
             ready
         );
+        let (tx, ty) = self.screen.text_origin();
+        let (w, h) = (self.screen.w, self.screen.h);
+        s += &format!(" ui={w:.0}x{h:.0} frame=0,0,{w:.0},{h:.0} text_at={tx:.0},{ty:.0}");
         if let Ok(p) = g.player() {
             let view = g.rendered_camera();
             let pos = p.position().unwrap_or(Vec3::new(0.0, 0.0, 0.0));
@@ -562,6 +662,25 @@ fn tick(g: &Game<'_>, state: &Shared) {
         return;
     }
     let now = g.now_ms();
+    let game_ms = viper::commands::game_timer(g);
+    {
+        let mut st = state.borrow_mut();
+        let bc = &mut st.bodycam;
+        bc.active = true;
+        if bc.pause.update(game_ms, now) {
+            if !bc.paused {
+                bc.paused = true;
+                bc.hide_for_pause(g);
+                viper::log!("LFR: bodycam hidden (game paused)");
+            }
+            return;
+        }
+        if bc.paused {
+            bc.paused = false;
+            viper::log!("LFR: bodycam back (game running)");
+        }
+    }
+    let screen = Screen::now();
     let (h, mi, s) = g.clock_time();
     let date = g.date();
     let mut st = state.borrow_mut();
@@ -569,7 +688,7 @@ fn tick(g: &Game<'_>, state: &Shared) {
     let [label, stamp, unit] =
         hud_lines((date.year, date.month, date.day), (h, mi, s), station.agency_tag, station.callsign, st.bodycam.badge);
     let bc = &mut st.bodycam;
-    bc.active = true;
+    bc.screen = screen;
 
     if bc.filter {
         bc.apply_filter(g);
@@ -591,7 +710,7 @@ fn tick(g: &Game<'_>, state: &Shared) {
         vignette: bc.filter,
     };
     let overlay = bc.overlay.get_or_insert_with(|| Overlay::new(now));
-    bc.images = overlay.draw(g, &hud);
+    bc.images = overlay.draw(g, screen, &hud);
 }
 
 /// Starts or stops the bodycam timer to match the setting.
@@ -677,6 +796,85 @@ mod tests {
         assert_eq!(d.len(), 32 * 32 * 4);
         assert_eq!(d[3], 0);
         assert_eq!(d[((16 * 32 + 16) * 4 + 3) as usize], 255);
+    }
+
+    fn sample_hud(vignette: bool) -> Hud {
+        let [label, stamp, unit] = hud_lines((2026, 12, 18), (14, 32, 5), "LHP", "7-LINCOLN-40", 4417);
+        Hud {
+            lines: alloc::vec![
+                alloc::vec![(Seg::Dot, String::new()), (Seg::Red, String::from("REC ")), (Seg::White, label)],
+                alloc::vec![(Seg::White, stamp)],
+                alloc::vec![(Seg::White, unit)],
+            ],
+            dot_on: true,
+            vignette,
+        }
+    }
+
+    #[test]
+    fn frame_covers_the_whole_screen_at_every_ui_size() {
+        for (w, h) in [(1920.0, 1080.0), (2560.0, 1440.0), (3840.0, 2160.0), (5120.0, 1440.0), (1280.0, 720.0)] {
+            let screen = Screen { w, h };
+            let images = layout(screen, &sample_hud(true));
+            let (k, r) = images[0];
+            assert_eq!(k, Key::Vignette);
+            assert_eq!(r, ImageRect { x: 0.0, y: 0.0, width: w, height: h }, "{w}x{h}");
+            assert_eq!(images.iter().filter(|(k, _)| *k == Key::Vignette).count(), 1);
+            assert!(layout(screen, &sample_hud(false)).iter().all(|(k, _)| *k != Key::Vignette));
+        }
+    }
+
+    #[test]
+    fn data_block_sits_top_left_inside_the_safe_margin() {
+        for (w, h) in [(1920.0, 1080.0), (2560.0, 1440.0), (3840.0, 2160.0), (5120.0, 1440.0), (1280.0, 720.0)] {
+            let screen = Screen { w, h };
+            let text: Vec<ImageRect> =
+                layout(screen, &sample_hud(true)).into_iter().filter(|(k, _)| *k != Key::Vignette).map(|(_, r)| r).collect();
+            assert_eq!(text.len(), 1 + "RECBODYCAM".len() + "2026-12-18T14:32:05".len() + "LHP7-LINCOLN-40ID4417".len());
+            let left = text.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+            let top = text.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+            let right = text.iter().map(|r| r.x + r.width).fold(0.0, f32::max);
+            let bottom = text.iter().map(|r| r.y + r.height).fold(0.0, f32::max);
+            // In from the corner by the margin (past the game's widest safe-zone inset, 3.5%)...
+            assert!(left >= w * 0.035 && left <= w * 0.05, "{w}x{h}: left {left}");
+            assert!(top >= h * 0.035 && top <= h * 0.05, "{w}x{h}: top {top}");
+            // ...and confined to the top-left corner, clear of the centre and the right-hand HUD.
+            assert!(right < w * 0.45, "{w}x{h}: right {right}");
+            assert!(bottom < h * 0.25, "{w}x{h}: bottom {bottom}");
+        }
+    }
+
+    #[test]
+    fn layout_scales_with_the_ui_not_the_stage() {
+        // v0.5.0 placed 1920x1080 numbers in a 3840x2160 view: everything in the top-left quarter.
+        let small = layout(Screen { w: 1920.0, h: 1080.0 }, &sample_hud(true));
+        let big = layout(Screen { w: 3840.0, h: 2160.0 }, &sample_hud(true));
+        assert_eq!(small.len(), big.len());
+        for ((ka, a), (kb, b)) in small.iter().zip(&big) {
+            assert_eq!(ka, kb);
+            for (u, v) in [(a.x, b.x), (a.y, b.y), (a.width, b.width), (a.height, b.height)] {
+                assert!((u * 2.0 - v).abs() < 1e-3, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn screen_falls_back_to_the_stage_on_bad_sizes() {
+        assert_eq!(Screen::from_ui(None), Screen::STAGE);
+        assert_eq!(Screen::from_ui(Some((f32::NAN, 1080.0))), Screen::STAGE);
+        assert_eq!(Screen::from_ui(Some((0.0, 0.0))), Screen::STAGE);
+        assert_eq!(Screen::from_ui(Some((3840.0, 2160.0))), Screen { w: 3840.0, h: 2160.0 });
+    }
+
+    #[test]
+    fn pause_is_a_standing_game_timer() {
+        let mut p = PauseWatch::default();
+        assert!(!p.update(1000, 0));
+        assert!(!p.update(1250, 250), "advancing");
+        assert!(!p.update(1250, 400), "same value, not long enough yet");
+        assert!(p.update(1250, 550), "standing still 300 ms");
+        assert!(p.update(1250, 5000));
+        assert!(!p.update(1251, 5250), "running again");
     }
 
     #[test]

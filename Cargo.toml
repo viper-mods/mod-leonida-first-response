@@ -1,7 +1,7 @@
 [package]
 name = "viper-lfr"
 description = "Leonida First Response (LFR): law enforcement gameplay for GTA VI (3-stage lighting & sirens, patrol stations, 10-code dispatch, scored stops, prisoner transport, court docket, AI backup, bodycam mode) with civilian 911 calls."
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
